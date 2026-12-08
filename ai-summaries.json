@@ -1,14 +1,14 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-08T03:33:45.631Z",
+  "updatedAt": "2026-12-08T06:46:37.818Z",
   "items": {
     "_posts/从 xLog 到 Notion + Hexo：折腾是为了更好地躺平.md": {
       "title": "从 xLog 到 Notion + Hexo：折腾是为了更好地躺平",
-      "hash": "fbec45398788171cea8b6840bfed1f480bfbb4f4",
-      "summary": "作者因 xLog 无法访问、数据难以备份、IPFS 图片“随缘加载”而决定迁移博客，最终选用 Notion 作无头 CMS、Hexo 生成静态页面、GitHub Actions 定时拉取并转换内容、Vercel 部署并加速。迁移基于 notion-hexo 模板二次开发，图片经 Elog 导出后随静态资源本地部署，避免依赖第三方图床。代价是旧文章截图大多无法找回。新流程只需在 Notion 将状态改为已发布，约两分钟即可自动上线。",
+      "hash": "00a47f2305740f3fe62c446b4764d47318c54a1d",
+      "summary": "作者因 xLog 无法访问、后台进不去、图片随 IPFS 加载失败而决定迁移博客，最终选用 Notion 作无头 CMS、Hexo 生成静态页、GitHub Actions 定时拉取 Notion 数据并触发构建、Vercel 部署的组合，基于 notion-hexo 模板二次开发，并用 Elog 把图片导出到本地随静态资源发布。旧文章截图已无法找回。发布时只需在 Notion 将状态改为已发布，约两分钟即可自动上线。",
       "model": "deepseek-flash",
       "imageCount": 2,
-      "generatedAt": "2026-12-08T03:33:45.365Z"
+      "generatedAt": "2026-12-08T06:46:37.567Z"
     }
   }
 }

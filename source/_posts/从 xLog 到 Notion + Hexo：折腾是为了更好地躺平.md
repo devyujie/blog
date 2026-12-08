@@ -6,7 +6,7 @@ ai: ''
 original: true
 permalink: From-xLog-to-Notion-Hexo/
 title: 从 xLog 到 Notion + Hexo：折腾是为了更好地躺平
-updated: '2026-02-27 11:30:00'
+updated: '2026-12-08 13:47:00'
 ---
 
 程序员写博客的宿命，往往逃不过这三大阶段：搭建博客、优化主题、迁移博客。至于写文章？那大概是第四阶段的事情了。
@@ -97,7 +97,7 @@ Web3 的存储号称“永存”，但在实际体验中却变成了“随缘加
 为了让这个“家”更符合我的口味，我又动了一系列手术：
 
 - **AI 摘要：**
-    - 接入[智谱](https://docs.bigmodel.cn/cn/guide/models/text/glm-4.7)的轻量高速小模型 `glm-4.7-flashx`，每篇文章自动生成 AI 摘要，方便读者快速了解文章核心内容。利用 AI 能力提取关键信息，让浏览更高效。
+    - ~~接入智谱的轻量高速小模型~~ ~~`glm-4.7-flashx`~~，现在改为了接入 [deepseek](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 的 `deepseek-flash`，每篇文章自动生成 AI 摘要，方便读者快速了解文章核心内容。利用 AI 能力提取关键信息，让浏览更高效。（deepseek-flash 还支持识别文章中的图片）
 - **交互体验升级：**
     - **Notion 风侧边栏：** 手搓了一个类似 Notion 原生的侧边目录预览（TOC），让阅读体验在 Hexo 上也能无缝衔接 Notion 的丝滑感。(手机端不展示此功能)
     - **电子宠物：** 在页面角落养了一只网页小宠物，文章看累了逗逗它，给博客增添了一点生活气。(手机端不展示此功能)
