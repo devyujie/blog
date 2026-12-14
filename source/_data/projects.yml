@@ -10,5 +10,5 @@
 
 - name: EarBuddy
   desc: Windows 任务栏的蓝牙耳机电量监控工具
-  link: https://github.com/devyujie/earbuddy
+  link: https://earbuddy.bianyujie.cn/
   icon: /projects/earbuddy-mark.svg
