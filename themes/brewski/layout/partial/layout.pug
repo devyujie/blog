@@ -6,9 +6,11 @@ html(lang=config.language)
         header.site-header
             .wrap.header-inner
                 h1.branding
-                    a(href=url_for())
-                        if theme.logo
-                            img.logo-image(src=url_for(theme.logo), alt='')
+                    a(href=url_for(), aria-label=config.title)
+                        if theme.logo && /\.svg$/i.test(theme.logo)
+                            != inline_svg(theme.logo, { class: 'logo-image', width: 46, height: 46, 'aria-hidden': 'true' })
+                        else if theme.logo
+                            img.logo-image(src=url_for(theme.logo), alt='', width='46', height='46', decoding='async', fetchpriority='high')
                         else
                             = config.title
                 include nav.pug

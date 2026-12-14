@@ -60,6 +60,7 @@ const MAX_IMAGE_TOTAL_BYTES = 24 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = Number(
   process.env.DEEPSEEK_TIMEOUT_MS || (THINKING_ENABLED ? 180000 : 60000)
 );
+const CONCURRENCY = Math.max(1, Number(process.env.DEEPSEEK_CONCURRENCY || 4));
 const MAX_ATTEMPTS = 3;
 const SCHEMA_VERSION = 2;
 
@@ -521,6 +522,29 @@ function loadCache() {
   return cache;
 }
 
+/**
+ * 以固定并发上限执行异步任务列表，兼顾多篇文章生成速度与接口限流保护
+ * @param {Array<T>} tasks 待执行任务列表
+ * @param {number} concurrency 最大并发数
+ * @param {(task: T) => Promise<void>} worker 单个任务处理函数
+ * @template T
+ */
+async function runWithConcurrency(tasks, concurrency, worker) {
+  if (!tasks.length) return;
+  const limit = Math.min(Math.max(1, concurrency), tasks.length);
+  let cursor = 0;
+
+  const runners = Array.from({ length: limit }, async () => {
+    while (cursor < tasks.length) {
+      const current = tasks[cursor];
+      cursor += 1;
+      await worker(current);
+    }
+  });
+
+  await Promise.all(runners);
+}
+
 async function main() {
   const cli = parseArgs(process.argv.slice(2));
   const apiKey = (process.env.DEEPSEEK_API_KEY || '').trim();
@@ -529,6 +553,7 @@ async function main() {
   const files = listMarkdownFiles(POSTS_DIR);
 
   const activeKeys = new Set();
+  const pendingTasks = [];
   let generated = 0;
   let reused = 0;
   let skipped = 0;
@@ -541,8 +566,9 @@ async function main() {
     return;
   }
 
-  console.log(`[ai-summary] 模型: ${MODEL}，接口: ${API_URL}，思考模式: ${THINKING_ENABLED ? `开启（${REASONING_EFFORT}）` : '关闭'}`);
+  console.log(`[ai-summary] 模型: ${MODEL}，接口: ${API_URL}，思考模式: ${THINKING_ENABLED ? `开启（${REASONING_EFFORT}）` : '关闭'}，并发: ${CONCURRENCY}`);
 
+  // 先在本地筛选命中缓存与待生成文章，避免无谓的异步等待
   for (const filePath of files) {
     const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = splitFrontMatter(raw);
@@ -568,27 +594,31 @@ async function main() {
       continue;
     }
 
+    pendingTasks.push({ key, title, hash, article });
+  }
+
+  // 有界并发请求 DeepSeek 接口，多篇新文章同步生成显著提速
+  await runWithConcurrency(pendingTasks, CONCURRENCY, async (task) => {
     try {
-      console.log(`[ai-summary] 生成中: ${key}${article.imageCount ? `（含 ${article.imageCount} 张图片）` : ''}`);
-      const summary = await generateSummary(apiKey, prompt, article);
-      cache.items[key] = {
-        title,
-        hash,
+      console.log(`[ai-summary] 生成中: ${task.key}${task.article.imageCount ? `（含 ${task.article.imageCount} 张图片）` : ''}`);
+      const summary = await generateSummary(apiKey, prompt, task.article);
+      cache.items[task.key] = {
+        title: task.title,
+        hash: task.hash,
         summary,
         model: MODEL,
-        imageCount: article.imageCount,
+        imageCount: task.article.imageCount,
         generatedAt: new Date().toISOString()
       };
       changed = true;
       generated += 1;
-      console.log('[ai-summary] 已生成');
-      await sleep(250);
+      console.log(`[ai-summary] 已生成: ${task.key}`);
     } catch (error) {
       failed += 1;
-      console.error(`[ai-summary] 生成失败: ${key}`);
+      console.error(`[ai-summary] 生成失败: ${task.key}`);
       console.error(`  ${error.message}`);
     }
-  }
+  });
 
   for (const key of Object.keys(cache.items)) {
     if (activeKeys.has(key)) continue;

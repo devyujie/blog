@@ -8,10 +8,9 @@ block description
     meta(name='description', content=desc)
 
 block head_extra
-    //- 评论区稍后才会加载，提前把连接建好
     if theme.giscus && theme.giscus.enable
-        link(rel='preconnect', href='https://giscus.app')
-    link(rel='preconnect', href='https://events.vercount.one')
+        link(rel='dns-prefetch', href='//giscus.app')
+    link(rel='dns-prefetch', href='//events.vercount.one')
 
 block container
     include mixins/post.pug

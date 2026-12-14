@@ -11,10 +11,6 @@ if theme.google_analytics
             var s = document.getElementsByTagName('script')[0]; s.parentNode.insertBefore(ga, s);
         })();
 
-//- 页面逻辑在 js/theme.js；这里只留它需要的配置。live2d 的脚本地址不加版本号，
-//- 因为它运行时按主脚本的目录去加载分块，地址要和 <head> 里的预加载完全一致（版本写在目录名里）
 script.
-    var __themeAssets = !{JSON.stringify({ live2d: theme.live2d || {}, mediumZoom: asset_url('vendor/medium-zoom/medium-zoom.min.js') })}
-script(defer src=asset_url('vendor/popper/popper.min.js'))
-script(defer src=asset_url('vendor/tippy/tippy-bundle.umd.min.js'))
+    var __themeAssets = !{JSON.stringify({ live2d: live2d_config(), mediumZoom: asset_url('vendor/medium-zoom/medium-zoom.min.js') })}
 script(defer src=asset_url('js/theme.js') fetchpriority='high')

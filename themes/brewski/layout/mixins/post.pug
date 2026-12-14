@@ -112,19 +112,25 @@ mixin postListFlat(posts, wrap)
 
 //- Post Page
 mixin post(item)
+    - var tocItems = (item.toc !== false) ? (Array.isArray(item.toc_items) ? item.toc_items : extract_toc_items(item.content)) : []
     .post.post-layout
-        if item.toc !== false
-            aside.post-toc-region(aria-label='文章目录')
+        if item.toc !== false && tocItems.length
+            aside.post-toc-region(aria-label='文章目录', data-toc-ssr='1')
                 .post-toc-system
                     nav.post-toc-rail(aria-label='目录缩略条')
                         ol.post-toc-rail-list
+                            each tocItem, idx in tocItems
+                                li(class='post-toc-rail-item level-' + tocItem.level + (idx === 0 ? ' is-active' : ''))
+                                    a.post-toc-rail-link(href='#' + tocItem.id, data-toc-target=tocItem.id, aria-label=tocItem.text, title=tocItem.text)
                     nav.post-toc-panel(aria-label='文章目录')
                         .post-toc-panel-head
                             span.post-toc-title 文章目录
                         .post-toc-list-wrap
                             span.post-toc-indicator
                             ol.post-toc-list
-                    //- PC 端悬停目录条时，只显示当前这一条的标题（JS 控制）
+                                each tocItem, idx in tocItems
+                                    li(class='post-toc-item level-' + tocItem.level + (idx === 0 ? ' is-active' : ''))
+                                        a.post-toc-link(href='#' + tocItem.id, data-toc-target=tocItem.id)= tocItem.text
                     .post-toc-hint(aria-hidden='true')
         article.post-block.post-main
             h1.post-title
