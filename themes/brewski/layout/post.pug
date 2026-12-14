@@ -9,7 +9,8 @@ block description
 
 block head_extra
     if theme.giscus && theme.giscus.enable
-        link(rel='dns-prefetch', href='//giscus.app')
+        link(rel='preconnect', href='https://giscus.app', crossorigin)
+        link(rel='preload', href='https://giscus.app/client.js', as='script')
     link(rel='dns-prefetch', href='//events.vercount.one')
 
 block container

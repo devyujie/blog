@@ -936,9 +936,11 @@ a {
 }
 
 .wx-qrcode-popover {
+  display: block;
   position: absolute;
   left: 50%;
   bottom: calc(100% + 10px);
+  width: max-content;
   padding: 0.5rem;
   border-radius: 10px;
   background: #1f242c;
@@ -975,6 +977,9 @@ a {
   display: block;
   width: 100px;
   height: 100px;
+  min-width: 100px;
+  min-height: 100px;
+  max-width: none;
   border-radius: 8px;
 }
 
@@ -1705,8 +1710,6 @@ pre .strong {
 
 .giscus-frame{
   margin-top: 4em;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 320px;
 }
 
 #live2d-widget {

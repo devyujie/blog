@@ -881,16 +881,36 @@ function cleanupGiscusObserver() {
 }
 
 /**
- * 初始化 Giscus 评论区，默认通过 IntersectionObserver 在滚动接近时按需加载
+ * 一次性向 <head> 注入 Giscus 预连接提示，加速 PJAX 跳转文章页后的 TLS 握手
+ */
+function ensureGiscusPreconnect() {
+    if (document.getElementById('giscus-preconnect')) return
+    var link = document.createElement('link')
+    link.id = 'giscus-preconnect'
+    link.rel = 'preconnect'
+    link.href = 'https://giscus.app'
+    link.crossOrigin = 'anonymous'
+    document.head.appendChild(link)
+}
+
+/**
+ * 初始化 Giscus 评论区：默认在首帧绘制后立即后台加载，用户读文章期间即可完成渲染，滑到底部零等待
  */
 function initGiscus() {
     cleanupGiscusObserver()
     var container = document.getElementById('giscus-container')
     if (!container) return
 
-    var loading = (container.getAttribute('data-loading') || 'lazy').toLowerCase()
+    ensureGiscusPreconnect()
+
+    var loading = (container.getAttribute('data-loading') || 'eager').toLowerCase()
     if (loading !== 'lazy' || typeof window.IntersectionObserver !== 'function') {
-        loadGiscus(container)
+        runAfterFirstPaint(function() {
+            var current = document.getElementById('giscus-container')
+            if (current === container) {
+                loadGiscus(container)
+            }
+        })
         return
     }
 
@@ -901,7 +921,7 @@ function initGiscus() {
             cleanupGiscusObserver()
             return
         }
-    }, { rootMargin: '400px 0px' })
+    }, { rootMargin: '800px 0px' })
 
     __giscusObserver.observe(container)
 }
@@ -1924,6 +1944,9 @@ function initPjaxPrefetch() {
         if (pointerType && pointerType !== 'mouse') return
         var link = event.target && event.target.closest ? event.target.closest('a') : null
         if (!isPjaxEligibleLink(link)) return
+        if (link.classList.contains('post-title-link')) {
+            ensureGiscusPreconnect()
+        }
         var href = link.getAttribute('href')
         if (__pjaxHoverTimer) {
             window.clearTimeout(__pjaxHoverTimer)
