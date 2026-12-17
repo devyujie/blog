@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-08T06:46:37.818Z",
+  "updatedAt": "2026-12-17T03:56:26.990Z",
   "items": {
     "_posts/从 xLog 到 Notion + Hexo：折腾是为了更好地躺平.md": {
       "title": "从 xLog 到 Notion + Hexo：折腾是为了更好地躺平",
@@ -9,6 +9,14 @@
       "model": "deepseek-flash",
       "imageCount": 2,
       "generatedAt": "2026-12-08T06:46:37.567Z"
+    },
+    "_posts/十二天，我用 AI 写了一款 Windows 蓝牙耳机电量查看工具，并沉淀了一套自动开发工作流。.md": {
+      "title": "十二天，我用 AI 写了一款 Windows 蓝牙耳机电量查看工具，并沉淀了一套自动开发工作流。",
+      "hash": "8d93f2bdc6f317a2833364d9ef473352b998cd0d",
+      "summary": "Windows 上查看蓝牙耳机电量需层层点进系统设置，同类工具要么占用上百兆内存，要么频繁查询唤醒休眠耳机。作者用 Native Shell 与 Rust 开发了常驻任务栏的 EarBuddy，只被动读取 Windows 已记录的数据，不打扰耳机，支持低电量变红提醒、实时声波与使用热力图。12 天内发布 6 个版本，经四轮性能优化，断开响应压至 40 毫秒内。开发中由 AI 按仓库文档并行写代码、跑测试，作者只守真机预览、确认推送、手动发布三道关，并打通构建缓存与官网自动同步。",
+      "model": "deepseek-flash",
+      "imageCount": 14,
+      "generatedAt": "2026-12-17T03:56:26.989Z"
     }
   }
 }

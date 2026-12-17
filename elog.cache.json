@@ -1,6 +1,26 @@
 {
   "docs": [
     {
+      "id": "43172e8a-beb7-800c-b35f-d07fb3699440",
+      "doc_id": "43172e8a-beb7-800c-b35f-d07fb3699440",
+      "updated": 1797479700000,
+      "properties": {
+        "date": "2026-12-17 00:00:00",
+        "tags": [
+          "开发",
+          "工具"
+        ],
+        "ai": true,
+        "original": true,
+        "permalink": "Building-EarBuddy-with-an-AI-agent/",
+        "title": "十二天，我用 AI 写了一款 Windows 蓝牙耳机电量查看工具，并沉淀了一套自动开发工作流。",
+        "updated": "2026-12-17 11:55:00"
+      },
+      "realName": "十二天，我用 AI 写了一款 Windows 蓝牙耳机电量查看工具，并沉淀了一套自动开发工作流。",
+      "relativePath": "/十二天，我用 AI 写了一款 Windows 蓝牙耳机电量查看工具，并沉淀了一套自动开发工作流。.md",
+      "docPath": "./source/_posts"
+    },
+    {
       "id": "30172e8a-beb7-80a7-9f47-c172ede86f56",
       "doc_id": "30172e8a-beb7-80a7-9f47-c172ede86f56",
       "updated": 1796708820000,
@@ -21,6 +41,44 @@
     }
   ],
   "catalog": [
+    {
+      "object": "page",
+      "id": "43172e8a-beb7-800c-b35f-d07fb3699440",
+      "created_time": "2026-12-09T09:43:00.000Z",
+      "last_edited_time": "2026-12-17T03:55:00.000Z",
+      "created_by": {
+        "object": "user",
+        "id": "7528572e-8991-4e26-876d-41d1ac76f2c1"
+      },
+      "last_edited_by": {
+        "object": "user",
+        "id": "7528572e-8991-4e26-876d-41d1ac76f2c1"
+      },
+      "cover": null,
+      "icon": null,
+      "parent": {
+        "type": "database_id",
+        "database_id": "30072e8a-beb7-810e-8173-e3785145856e"
+      },
+      "in_trash": false,
+      "is_archived": false,
+      "is_locked": false,
+      "properties": {
+        "date": "2026-12-17 00:00:00",
+        "tags": [
+          "开发",
+          "工具"
+        ],
+        "ai": true,
+        "original": true,
+        "permalink": "Building-EarBuddy-with-an-AI-agent/",
+        "title": "十二天，我用 AI 写了一款 Windows 蓝牙耳机电量查看工具，并沉淀了一套自动开发工作流。",
+        "updated": "2026-12-17 11:55:00"
+      },
+      "url": "https://app.notion.com/p/AI-Windows-43172e8abeb7800cb35fd07fb3699440",
+      "public_url": null,
+      "archived": false
+    },
     {
       "object": "page",
       "id": "30172e8a-beb7-80a7-9f47-c172ede86f56",
