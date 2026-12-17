@@ -574,6 +574,9 @@ table tbody td :last-child {
   visibility: visible;
   transform: translate(-50%, 0);
 }
+.post-meta-secondary {
+  display: contents;
+}
 .post-tags {
   display: inline-flex;
   flex-wrap: wrap;
@@ -1375,10 +1378,13 @@ pre .strong {
   .post-main .post-info {
     flex-wrap: wrap;
     gap: 0.38rem 0.52rem;
-    line-height: 1;
   }
   .post-main .post-date {
-    white-space: nowrap;
+    flex: 0 0 100%;
+    order: 1;
+  }
+  .post-main .post-info a.post-from {
+    margin-left: 0;
   }
   .post-ai-summary {
     margin-top: 1em;
@@ -1389,11 +1395,20 @@ pre .strong {
     font-size: 0.8em;
     line-height: 1.75;
   }
-  .post-pv {
-    margin-left: 1rem !important;
+  .post-main .post-meta-secondary {
+    display: flex;
+    flex: 1 1 0;
+    min-width: min-content;
+    align-items: flex-start;
+    gap: 0.52rem;
+  }
+  .post-main .post-meta-secondary:has(> .post-pv:only-child:not(.is-ready)) {
+    display: none;
   }
   .post-main .post-pv {
-    margin-left: auto !important;
+    flex-shrink: 0;
+    line-height: 1.25;
+    margin-left: 0 !important;
   }
   .post-main .post-declare-badges {
     margin-right: 0.24rem;
@@ -1436,8 +1451,14 @@ pre .strong {
     color: rgba(34, 40, 49, 0.09);
   }
   .post-main .post-tags {
+    min-width: 0;
     margin-left: 0 !important;
     gap: 0.36rem;
+  }
+  .post-main .post-tag {
+    overflow-wrap: anywhere;
+    white-space: normal;
+    line-height: 1.25;
   }
   .post-block .post-title {
     font-size: 1.8em;
@@ -1844,33 +1865,8 @@ pre .strong {
   }
 }
 
-/* 手机端：目录作为普通区块显示在文章顶部，限高滚动，不把正文挤得太靠下 */
 @media screen and (max-width: 700px) {
   .post-toc-region {
-    margin: 0.6em 0.4em 0;
-    padding: 0.6rem 0.7rem;
-    border: 1px solid rgba(34, 40, 49, 0.09);
-    border-radius: 0.75rem;
-    background: #fff;
-  }
-
-  .post-toc-title {
-    font-size: 0.8em;
-  }
-
-  .post-toc-list-wrap {
-    margin-top: 0.2em;
-    max-height: 9.5em;
-    overflow: auto;
-  }
-
-  .post-toc-item.level-2 .post-toc-link {
-    padding: 0.2em 0.4em;
-    font-size: 0.92em;
-  }
-
-  .post-toc-item.level-3 .post-toc-link {
-    padding: 0.2em 0.4em 0.2em 1.1em;
-    font-size: 0.9em;
+    display: none;
   }
 }
