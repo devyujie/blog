@@ -4,6 +4,7 @@ var __scrollTicking = false
 var __cachedHeaderHeight = -1
 var __themeAssets = window.__themeAssets || {}
 var __live2dOptions = __themeAssets.live2d || {}
+var __live2dLoading = false
 var __postTocCleanup = null
 // 文章侧栏目录与小猫仅在桌面宽度启用。
 var __compactViewport = window.matchMedia('(max-width: 1200px)')
@@ -404,7 +405,7 @@ function getPjaxCacheKey(url) {
 function createPjaxSnapshot(source, tagFooter) {
     var root = tagFooter ? source : source.querySelector('#swup')
     var main = root && root.querySelector('main.container')
-    var footer = tagFooter || (root && root.querySelector('footer'))
+    var footer = tagFooter || (root && root.querySelector(':scope > footer'))
     if (!main || !footer) throw new Error('找不到站内导航的页面容器')
 
     var title = source.querySelector('title')
@@ -419,12 +420,8 @@ function createPjaxSnapshot(source, tagFooter) {
     if (source === document) {
         main = main.cloneNode(true)
         footer = footer.cloneNode(true)
-        // 首帧期间用户可能已经展开二维码，返回页面时保持收起状态。
-        var trigger = footer.querySelector('.wx-tooltip-trigger.is-open')
-        if (trigger) {
-            trigger.classList.remove('is-open')
-            trigger.setAttribute('aria-expanded', 'false')
-        }
+        // 全站只有一个版权区，切页时直接移动该节点。
+        footer.querySelector(':scope > .copyright').remove()
     } else {
         // 切页只插入内容，脚本由全局入口统一管理。
         root.querySelectorAll('script, style, link').forEach(function removeAsset(node) {
@@ -460,7 +457,6 @@ function getCachedPjaxEntry(key) {
     // 小标签首次使用时才展开模板。仅复用版权区，避免带入文章的上下篇导航。
     if (entry.snapshot.content) {
         var footer = document.createElement('footer')
-        footer.appendChild(document.querySelector('#swup .copyright').cloneNode(true))
         entry.snapshot = createPjaxSnapshot(entry.snapshot.content, footer)
     }
     __pjaxCache.set(key, entry)
@@ -472,14 +468,17 @@ function requestPjaxHtml(url, priority) {
     var key = getPjaxCacheKey(url)
     if (__pjaxInFlight[key]) return __pjaxInFlight[key]
 
-    var request = fetch(url.href, { credentials: 'same-origin', priority: priority })
+    // 目录地址和 /index.html 共用静态切页数据，不重复下载公共样式与站点外壳。
+    var path = normalizePathname(url.pathname)
+    var dataUrl = '/pjax' + (path === '/' ? '' : path) + '/index.json'
+    var request = fetch(dataUrl, { credentials: 'same-origin', priority: priority })
         .then(function readPage(response) {
             if (!response.ok) throw new Error('站内页面请求失败 ' + response.status)
-            return response.text()
+            return response.json()
         })
-        .then(function preparePage(html) {
+        .then(function preparePage(data) {
             var template = document.createElement('template')
-            template.innerHTML = html
+            template.innerHTML = data.html
             var snapshot = createPjaxSnapshot(template.content)
             setPjaxCache(key, snapshot)
             return snapshot
@@ -853,11 +852,12 @@ function warmLive2DAssets(preload) {
 
 /** 只在首次页面绘制后启动小猫，不参与正文、切页的等待链。 */
 function initLive2D() {
-    if (!shouldLoadLive2D()) return
+    if (__live2dLoading || !shouldLoadLive2D()) return
     var options = __live2dOptions
     if (options.once && window.__live2dInitialized) return
 
     // 主脚本下载的同时预热所需资源，任意一项较慢都不会推迟调用 init。
+    __live2dLoading = true
     warmLive2DAssets(options.preload)
     ensureScriptOnce('live2d-widget-script', options.script, 'low').then(function mountLive2D() {
         // 下载期间切到后台时暂停初始化，用户回到当前页后继续。
@@ -889,6 +889,10 @@ function initLive2D() {
         revealLive2DWidget()
     }).catch(function reportWidgetError(error) {
         console.warn('小猫加载失败', error)
+    }).finally(function resumePagePrefetch() {
+        // 主脚本结束后恢复后台队列。用户主动点击或悬停始终可直接请求。
+        __live2dLoading = false
+        warmPjaxLinkCache()
     })
 }
 
@@ -917,6 +921,10 @@ function ensureMediumZoom() {
             })
             window.__mediumZoomInstance.on('open', function() {
                 document.body.classList.add('zoom-preview-open')
+            })
+            // 动画期间切页时组件暂不接受关闭，打开完成后立即回收。
+            window.__mediumZoomInstance.on('opened', function closeStalePreview(event) {
+                if (!event.target.isConnected) window.__mediumZoomInstance.close()
             })
             window.__mediumZoomInstance.on('closed', function() {
                 document.body.classList.remove('zoom-preview-open')
@@ -957,8 +965,9 @@ function initImagePreviewDelegate() {
         event.preventDefault()
         target.classList.add('previewable-image')
 
-        ensureMediumZoom().then(function(zoom) {
-            if (!zoom) return
+        // 脚本尚未加载完就离开文章时，不对旧的图片执行放大。
+        ensureMediumZoom().then(function openCurrentImage(zoom) {
+            if (!zoom || !target.isConnected) return
             zoom.attach(target)
             zoom.open({ target: target })
         })
@@ -1064,7 +1073,10 @@ function initPageFeatures() {
 
 /** 后台最多同时下载两个页面，实际点击仍直接使用导航请求。 */
 function warmPjaxLinkCache() {
-    while (__pjaxWarmActive < 2 && __pjaxWarmQueue.length && shouldPrefetchPjax()) {
+    if (__live2dLoading) return
+    // 3G 下串行准备，避免多个预取与正在显示的图片争用带宽。
+    var limit = navigator.connection && navigator.connection.effectiveType === '3g' ? 1 : 2
+    while (__pjaxWarmActive < limit && __pjaxWarmQueue.length && shouldPrefetchPjax()) {
         var url = __pjaxWarmQueue.shift()
         var request = prefetchPjaxUrl(url, 'low')
         if (!request) continue
@@ -1096,7 +1108,8 @@ function queuePageLinks(selector, limit) {
 /** 每次切页或可见性变化都丢弃旧任务，首帧显示后再安排当前页面的请求。 */
 function schedulePagePrefetch() {
     if (__pjaxWarmCancel) __pjaxWarmCancel()
-    var queue = __pjaxWarmQueue = []
+    var queue = []
+    __pjaxWarmQueue = queue
     if (!shouldPrefetchPjax()) return
 
     // 顶栏和未内联的标签优先，普通文章只在空闲期获取前两篇的 HTML。
@@ -1157,11 +1170,14 @@ function cancelPendingNavigation() {
 /** 在同一次更新中替换正文和页脚，保留顶栏和已初始化的小猫。 */
 function swapPjaxContainers(snapshot) {
     var root = document.getElementById('swup')
+    var main = document.importNode(snapshot.mainNode, true)
+    var footer = document.importNode(snapshot.footerNode, true)
+    // 解除旧图引用，避免放大组件保留整棵已离开的文章节点树。
+    if (window.__mediumZoomInstance) window.__mediumZoomInstance.detach()
+    closeAllWxQrcodePopovers(null)
+    footer.appendChild(root.querySelector(':scope > footer > .copyright'))
     syncSnapshotHead(snapshot)
-    root.replaceChildren(
-        document.importNode(snapshot.mainNode, true),
-        document.importNode(snapshot.footerNode, true)
-    )
+    root.replaceChildren(main, footer)
 }
 
 /** 只让最近一次导航更新历史、当前页和滚动位置。 */
@@ -1233,7 +1249,11 @@ function initPjaxNavigation() {
     __pjaxCurrentPath = getRouteKeyFromUrl(initialUrl)
     initPjaxPrefetch()
 
-    document.addEventListener('visibilitychange', schedulePagePrefetch)
+    // 在后台打开的页面恢复可见时，补上首帧时跳过的资源。
+    document.addEventListener('visibilitychange', function resumeVisiblePage() {
+        if (!document.hidden && !__compactViewport.matches) runAfterFirstPaint(initLive2D)
+        schedulePagePrefetch()
+    })
 
     // 首屏显示后才复制初始页面。极早点击已经完成切换时，不把新页面写入旧地址。
     runAfterFirstPaint(function prepareNavigation() {
@@ -1284,9 +1304,9 @@ function initPage() {
         if (!__compactViewport.matches) runAfterFirstPaint(initLive2D)
     })
     initPjaxNavigation()
-    initPageFeatures()
-    // 首屏内容先显示，小猫下载不阻塞页面初始化。
+    // 正文先显示，小猫和自动预取错峰启动，页面交互不等待任何后台下载。
     if (!__compactViewport.matches) runAfterFirstPaint(initLive2D)
+    initPageFeatures()
 }
 
 if (document.readyState === 'loading') {

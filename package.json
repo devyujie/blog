@@ -27,6 +27,8 @@
     "hexo-generator-tag": "^2.0.0",
     "hexo-renderer-marked": "^7.0.1",
     "hexo-renderer-pug": "^3.0.0",
-    "hexo-server": "^3.0.0"
+    "hexo-server": "^3.0.0",
+    "parse5": "7.3.0",
+    "sharp": "0.35.6"
   }
 }

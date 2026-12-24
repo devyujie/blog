@@ -65,7 +65,7 @@ mixin posts()
                             +postTitle(item.title)
                     +postInfo(item)
                     .post-content
-                        != item.excerpt
+                        != article_images(item.excerpt)
                     //- a.read-more(href=url_for(item.path))
                     //-     != __('read_more')
         - })
@@ -136,4 +136,4 @@ mixin post(item)
                     .post-ai-summary-label AI 摘要
                     p.post-ai-summary-content= item.ai_summary
             .post-content
-                != item.content
+                != article_images(item.content)

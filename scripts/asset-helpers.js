@@ -3,11 +3,13 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const sharp = require('sharp');
 
 const assetVersions = new Map();
 const inlineStyleCache = new Map();
 const inlineSvgCache = new Map();
-const live2dModelCache = new Map();
+let preparedModel = null;
+const webpAssets = new Map();
 // 上限按最终写入单页的 UTF-8 字节累计，包含模板标签，不依赖网络压缩率。
 const TAG_PAGE_BUDGET = 3 * 1024;
 const tagPages = new Map();
@@ -246,61 +248,112 @@ hexo.extend.helper.register('inline_svg', function inlineSvg(assetPath, attrs) {
   return svg;
 });
 
-/**
- * 构建 Live2D 运行期配置并解析模型核心资源清单，供前端在首帧绘制后并行预热（不阻塞 <head> 首屏）
- */
-hexo.extend.helper.register('live2d_config', function live2dConfig() {
-  const live2d = this.theme.live2d || {};
-  if (!live2d.enable || !live2d.script) return live2d;
+// 派生文件名跟随文件内容变化，原始 PNG 和旧模型清单继续保留原路径。
+function versionedPath(file, suffix, data) {
+  const version = crypto.createHash('sha256').update(data).digest('hex').slice(0, 12);
+  return file.slice(0, -suffix.length) + '.' + version;
+}
 
-  const isLocal = (target) => /^\//.test(target);
-  const toUrl = (target) => (isLocal(target) ? this.url_for(target.replace(/^\//, '')) : target);
-  // 预加载的资源类型与组件最终发起的请求保持一致。
-  const preload = [];
+// 只处理静态 8 位 PNG。方向 1 是正常朝向，需旋转、带颜色配置或动画的图片沿用原件。
+async function encodeWebp(file, size) {
+  const image = sharp(file);
+  const meta = await image.metadata();
+  if (meta.depth !== 'uchar' || meta.hasProfile || meta.orientation > 1 || meta.pages > 1) return null;
+  const bytes = await image.webp({ lossless: true, exact: true, effort: 5 }).toBuffer();
+  if (bytes.length >= size) return null;
+  return bytes;
+}
 
-  if (path.posix.basename(live2d.script) === 'L2Dwidget.min.js') {
-    const chunkPath = path.posix.join(path.posix.dirname(live2d.script), 'L2Dwidget.0.min.js');
-    preload.push({ as: 'script', href: toUrl(chunkPath) });
+// 在标签页和其他模板渲染之前准备派生资源，串行编码控制大图的内存峰值。
+hexo.extend.filter.register('after_generate', async function prepareWebpAssets() {
+  const files = hexo.route.list().filter(function isLocalPng(file) {
+    return /^(?:images|live2d)\/.+\.png$/i.test(file);
+  });
+  const current = new Set(files);
+  for (const key of webpAssets.keys()) {
+    if (!current.has(key)) webpAssets.delete(key);
   }
-
-  if (live2d.model && isLocal(live2d.model)) {
-    const modelFile = path.join(hexo.source_dir, live2d.model.replace(/^\/+/, ''));
-    if (fs.existsSync(modelFile)) {
-      const stat = fs.statSync(modelFile);
-      const cached = live2dModelCache.get(modelFile);
-      let model = null;
-
-      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-        model = cached.model;
-      } else {
-        try {
-          model = JSON.parse(fs.readFileSync(modelFile, 'utf8'));
-          live2dModelCache.set(modelFile, { mtimeMs: stat.mtimeMs, size: stat.size, model });
-        } catch (error) {
-          hexo.log.warn(`[live2d] 解析模型清单失败: ${live2d.model}`);
-        }
-      }
-
-      if (model && typeof model === 'object') {
-        const modelDir = path.posix.dirname(live2d.model);
-        const resolveModelUrl = (rel) => this.url_for(path.posix.join(modelDir, rel).replace(/^\/+/, ''));
-
-        preload.push({ as: 'fetch', href: toUrl(live2d.model) });
-        if (model.model) preload.push({ as: 'fetch', href: resolveModelUrl(model.model) });
-        if (model.pose) preload.push({ as: 'fetch', href: resolveModelUrl(model.pose) });
-        if (model.motions && Array.isArray(model.motions.idle) && model.motions.idle[0] && model.motions.idle[0].file) {
-          preload.push({ as: 'fetch', href: resolveModelUrl(model.motions.idle[0].file) });
-        }
-        if (Array.isArray(model.textures)) {
-          for (let i = 0; i < model.textures.length; i += 1) {
-            preload.push({ as: 'image', href: resolveModelUrl(model.textures[i]) });
-          }
-        }
-      }
+  for (const file of files) {
+    const source = path.join(hexo.source_dir, file);
+    if (!fs.existsSync(source)) continue;
+    const stat = fs.statSync(source);
+    const signature = stat.size + ':' + stat.mtimeMs;
+    let asset = webpAssets.get(file);
+    if (!asset || asset.signature !== signature) {
+      const bytes = await encodeWebp(source, stat.size);
+      const url = bytes && versionedPath(file, '.png', bytes) + '.webp';
+      asset = { signature, bytes, url };
+      webpAssets.set(file, asset);
     }
+    if (asset.url) hexo.route.set(asset.url, asset.bytes);
   }
 
-  return Object.assign({}, live2d, { preload });
+  // 静态生成器会先枚举路由，必须在渲染任何页面前注册模型清单。
+  preparedModel = prepareModel(hexo.theme.config.live2d);
+}, 3);
+
+// 只替换正文中的本地静态图片，保留原图链接、尺寸和已有的 picture、代码示例。
+hexo.extend.helper.register('article_images', function articleImages(html) {
+  if (!html) return '';
+  const elements = /<(picture|pre|code|script|style)\b[^>]*>[\s\S]*?<\/\1>|<img\b[^>]*>/gi;
+  const context = this;
+  return html.replace(elements, function renderImage(tag, protectedTag) {
+    if (protectedTag) return tag;
+    // 旧 Hexo 缓存的首图带有自动生成的高优先级，统一交给浏览器根据视口加载。
+    const img = tag.replace(/\sfetchpriority="high"/i, '').replace(/^<img\b(?![^>]*\sloading=)/i, '<img loading="lazy"');
+    const src = img.match(/\ssrc=["']\/(images\/[^"'?#]+\.png)["']/i);
+    if (!src || /\ssrcset=/i.test(img)) return img;
+    const asset = webpAssets.get(src[1]);
+    if (!asset || !asset.url) return img;
+    const webp = escapeAttrValue(context.url_for(asset.url));
+    return '<picture><source type="image/webp" srcset="' + webp + '">' + img + '</picture>';
+  });
+});
+
+// 清单放在原模型目录中，确保动作、姿势和模型二进制文件的相对路径不变。
+function prepareModel(options) {
+  if (!options?.enable || !options.model?.startsWith('/')) return null;
+  const file = options.model.slice(1);
+  const dir = path.posix.dirname(file);
+  const model = JSON.parse(fs.readFileSync(path.join(hexo.source_dir, file), 'utf8'));
+  let changed = false;
+  model.textures = model.textures.map(function texturePath(texture) {
+    const asset = webpAssets.get(path.posix.join(dir, texture));
+    if (!asset?.url) return texture;
+    changed = true;
+    return path.posix.relative(dir, asset.url);
+  });
+
+  let route = file;
+  if (changed) {
+    const data = JSON.stringify(model);
+    route = versionedPath(file, '.model.json', data) + '.model.json';
+    hexo.route.set(route, data);
+  }
+  return { route, model, dir };
+}
+
+// 模型预热与实际渲染共用一份清单，避免同时下载原图和 WebP。
+hexo.extend.helper.register('live2d_config', function live2dConfig() {
+  const options = this.theme.live2d;
+  if (!options?.enable || !options.script) return options;
+  const preload = [];
+  if (path.posix.basename(options.script) === 'L2Dwidget.min.js') {
+    const chunk = path.posix.join(path.posix.dirname(options.script), 'L2Dwidget.0.min.js');
+    preload.push({ as: 'script', href: this.url_for(chunk) });
+  }
+  if (!preparedModel) return { ...options, preload };
+
+  const { model, route, dir } = preparedModel;
+  const modelUrl = this.url_for(route);
+  preload.push({ as: 'fetch', href: modelUrl });
+  for (const file of [model.model, model.pose, model.motions?.idle?.[0]?.file]) {
+    if (file) preload.push({ as: 'fetch', href: this.url_for(path.posix.join(dir, file)) });
+  }
+  for (const texture of model.textures) {
+    preload.push({ as: 'image', href: this.url_for(path.posix.join(dir, texture)) });
+  }
+  return { ...options, model: modelUrl, preload };
 });
 
 // 读取 Hexo 实际生成的标签页，直接复用排序、标题和日期格式，不从首页反推列表。

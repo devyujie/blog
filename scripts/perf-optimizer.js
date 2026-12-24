@@ -281,14 +281,13 @@ function resolveLocalImageDimensions(src) {
 }
 
 /**
- * 为文章 HTML 中的所有 <img> 静态注入宽高、异步解码、预览类名及首图/非首图加载优先级
+ * 为文章 HTML 中的所有 <img> 静态注入宽高、异步解码、预览类名及视口懒加载属性
  * @param {string} html 文章 HTML 片段
  * @returns {string} 增强后的 HTML 片段
  */
 function enhanceHtmlImages(html) {
   if (!html || !html.includes('<img')) return html;
 
-  let imageIndex = 0;
   return html.replace(/<img\b([^>]*?)(\/?)>/gi, function replaceImg(match, rawAttrs, selfClose) {
     let attrs = rawAttrs || '';
     const src = getHtmlAttr(attrs, 'src');
@@ -299,14 +298,8 @@ function enhanceHtmlImages(html) {
       attrs += ' decoding="async"';
     }
 
-    // 第一张图作为潜在 LCP 目标优先加载，后续图片启用原生懒加载
-    if (imageIndex === 0) {
-      if (!/\bfetchpriority\s*=/i.test(attrs)) {
-        attrs += ' fetchpriority="high"';
-      }
-    } else if (!/\bloading\s*=/i.test(attrs)) {
-      attrs += ' loading="lazy"';
-    }
+    // 文章标题和摘要的高度不固定，交给浏览器按图片距视口的距离安排加载。
+    if (!/\bloading\s*=/i.test(attrs)) attrs += ' loading="lazy"';
 
     // 补充真实像素尺寸以彻底消除图片加载导致的布局抖动（CLS）
     if (!/\bwidth\s*=/i.test(attrs) && !/\bheight\s*=/i.test(attrs)) {
@@ -316,7 +309,6 @@ function enhanceHtmlImages(html) {
       }
     }
 
-    imageIndex += 1;
     return `<img${attrs}${selfClose}>`;
   });
 }

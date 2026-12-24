@@ -16,7 +16,7 @@ block container
                 != page.title
             if page.content && page.content.trim()
                 .post-content.projects-intro
-                    != page.content
+                    != article_images(page.content)
             if projects.length
                 .project-grid
                     each project in projects
