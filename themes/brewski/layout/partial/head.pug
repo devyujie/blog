@@ -30,5 +30,8 @@ link(rel='icon', href=url_for(theme.favicon))
 link(rel='alternate', type='application/rss+xml', title=config.title + ' RSS Feed', href=url_for('rss.xml'))
 include scripts.pug
 style#theme-inline-css!= inline_styles()
+- var pageStyles = inline_page_styles()
+if pageStyles
+    style#page-inline-css!= pageStyles
 
 block head_extra

@@ -23,7 +23,10 @@ var __pjaxMetaSelectors = [
 ]
 var __pjaxCacheLimit = 24
 var __pjaxCacheTtlMs = 30 * 60 * 1000
-var __pjaxWarmLimit = 3
+// 所有页面共用两个后台请求名额，切页只替换尚未启动的任务。
+var __pjaxWarmQueue = []
+var __pjaxWarmActive = 0
+var __pjaxWarmCancel = null
 var __pjaxNavigationTimeoutMs = 12000
 var __pjaxLoadingTimer = null
 var __pjaxPrefetchBound = false
@@ -398,10 +401,10 @@ function getPjaxCacheKey(url) {
  * 只保留切换时需要的节点和页面信息。首个页面还在显示，必须克隆；
  * 预取页来自惰性模板，可以直接取下节点，释放其余页面结构。
  */
-function createPjaxSnapshot(source) {
-    var root = source.querySelector('#swup')
+function createPjaxSnapshot(source, tagFooter) {
+    var root = tagFooter ? source : source.querySelector('#swup')
     var main = root && root.querySelector('main.container')
-    var footer = root && root.querySelector('footer')
+    var footer = tagFooter || (root && root.querySelector('footer'))
     if (!main || !footer) throw new Error('找不到站内导航的页面容器')
 
     var title = source.querySelector('title')
@@ -454,6 +457,12 @@ function getCachedPjaxEntry(key) {
     if (!entry) return null
     __pjaxCache.delete(key)
     if (Date.now() - entry.at > __pjaxCacheTtlMs) return null
+    // 小标签首次使用时才展开模板。仅复用版权区，避免带入文章的上下篇导航。
+    if (entry.snapshot.content) {
+        var footer = document.createElement('footer')
+        footer.appendChild(document.querySelector('#swup .copyright').cloneNode(true))
+        entry.snapshot = createPjaxSnapshot(entry.snapshot.content, footer)
+    }
     __pjaxCache.set(key, entry)
     return entry.snapshot
 }
@@ -514,11 +523,11 @@ function isPjaxEligibleLink(link) {
 /** 后台预取只占用空闲带宽，用户主动指向的顶栏链接优先。 */
 function prefetchPjaxUrl(url, priority) {
     var key = getPjaxCacheKey(url)
-    if (getCachedPjaxEntry(key) || __pjaxInFlight[key]) return false
-
+    var cached = __pjaxCache.get(key)
+    if (cached && Date.now() - cached.at <= __pjaxCacheTtlMs) return
+    if (__pjaxInFlight[key]) return
     // 预取失败不影响当前页，下次点击仍会正常请求。
-    requestPjaxHtml(url, priority).catch(function ignorePrefetchError() {})
-    return true
+    return requestPjaxHtml(url, priority).catch(function ignorePrefetchError() {})
 }
 
 /**
@@ -1038,26 +1047,70 @@ function syncPostToc() {
  * 初始化当前页面级功能（首屏进入与每次 PJAX 切换后调用）
  */
 function initPageFeatures() {
+    // 仅登记模板，首屏不创建副本。离开当前页后仍可通过同一缓存命中。
+    document.querySelectorAll('template[data-pjax-tag]').forEach(function registerTag(template) {
+        var key = getPjaxCacheKey(createPjaxUrl(template.dataset.pjaxTag))
+        if (key && !__pjaxCache.has(key)) setPjaxCache(key, template)
+        template.remove()
+    })
     updateNavActiveState()
     if (window.initGiscus) window.initGiscus()
     initHeadingAnchors()
     syncPostToc()
     initVercountVisibility()
     initVercount()
+    if (__pjaxBound) schedulePagePrefetch()
 }
 
-/** 等首帧显示后再低优先级预取其他顶栏页，避开正在浏览的地址。 */
-function warmPjaxLinkCache(limit) {
-    if (!shouldPrefetchPjax()) return
-    var links = document.querySelectorAll('.site-header .nav-list-link')
-    var count = 0
-    for (var i = 0; i < links.length && count < limit; i += 1) {
-        var link = links[i]
-        if (!isPjaxEligibleLink(link)) continue
-        var url = createPjaxUrl(link.href)
-        if (getRouteKeyFromUrl(url) === __pjaxCurrentPath) continue
-        if (prefetchPjaxUrl(url, 'low')) count += 1
+/** 后台最多同时下载两个页面，实际点击仍直接使用导航请求。 */
+function warmPjaxLinkCache() {
+    while (__pjaxWarmActive < 2 && __pjaxWarmQueue.length && shouldPrefetchPjax()) {
+        var url = __pjaxWarmQueue.shift()
+        var request = prefetchPjaxUrl(url, 'low')
+        if (!request) continue
+        __pjaxWarmActive += 1
+        // 释放名额后从当前页面的队列中继续取任务。
+        request.then(function releaseSlot() {
+            __pjaxWarmActive -= 1
+            warmPjaxLinkCache()
+        })
     }
+}
+
+/** 仅收集当前页中不同的站内链接，已内联的标签不占用预取名额。 */
+function queuePageLinks(selector, limit) {
+    var links = document.querySelectorAll(selector)
+    var seen = new Set()
+    for (var i = 0; i < links.length && seen.size < limit; i += 1) {
+        if (!isPjaxEligibleLink(links[i])) continue
+        var url = createPjaxUrl(links[i].href)
+        var key = getPjaxCacheKey(url)
+        if (getRouteKeyFromUrl(url) === __pjaxCurrentPath || seen.has(key)) continue
+        var cached = __pjaxCache.get(key)
+        if (cached && cached.snapshot.content) continue
+        seen.add(key)
+        __pjaxWarmQueue.push(url)
+    }
+}
+
+/** 每次切页或可见性变化都丢弃旧任务，首帧显示后再安排当前页面的请求。 */
+function schedulePagePrefetch() {
+    if (__pjaxWarmCancel) __pjaxWarmCancel()
+    var queue = __pjaxWarmQueue = []
+    if (!shouldPrefetchPjax()) return
+
+    // 顶栏和未内联的标签优先，普通文章只在空闲期获取前两篇的 HTML。
+    runAfterFirstPaint(function prepareLinks() {
+        if (queue !== __pjaxWarmQueue || !shouldPrefetchPjax()) return
+        queuePageLinks('.site-header .nav-list-link', 4)
+        queuePageLinks('#swup .post-tag', 2)
+        warmPjaxLinkCache()
+        __pjaxWarmCancel = scheduleIdle(function prepareArticles() {
+            __pjaxWarmCancel = null
+            queuePageLinks('#swup .post-title-link', 2)
+            warmPjaxLinkCache()
+        }, 1500, 200)
+    })
 }
 
 /** 顶栏悬停、触屏按下和键盘聚焦立即预取，划过文章列表时仍防抖。 */
@@ -1076,7 +1129,7 @@ function initPjaxPrefetch() {
         var url = createPjaxUrl(link.href)
         if (getRouteKeyFromUrl(url) === __pjaxCurrentPath) return
         clearTimeout(__pjaxHoverTimer)
-        if (!hover || link.classList.contains('nav-list-link')) {
+        if (!hover || link.matches('.nav-list-link, .post-tag')) {
             prefetchPjaxUrl(url, 'high')
             return
         }
@@ -1180,9 +1233,10 @@ function initPjaxNavigation() {
     __pjaxCurrentPath = getRouteKeyFromUrl(initialUrl)
     initPjaxPrefetch()
 
+    document.addEventListener('visibilitychange', schedulePagePrefetch)
+
     // 首屏显示后才复制初始页面。极早点击已经完成切换时，不把新页面写入旧地址。
     runAfterFirstPaint(function prepareNavigation() {
-        warmPjaxLinkCache(__pjaxWarmLimit)
         var key = getPjaxCacheKey(initialUrl)
         if (__pjaxCurrentPath === getRouteKeyFromUrl(initialUrl) && !__pjaxCache.has(key)) {
             setPjaxCache(key, createPjaxSnapshot(document))

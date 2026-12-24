@@ -8,6 +8,9 @@ const assetVersions = new Map();
 const inlineStyleCache = new Map();
 const inlineSvgCache = new Map();
 const live2dModelCache = new Map();
+// 上限按最终写入单页的 UTF-8 字节累计，包含模板标签，不依赖网络压缩率。
+const TAG_PAGE_BUDGET = 3 * 1024;
+const tagPages = new Map();
 
 // 需要内联到首屏 <head> 的核心样式文件（按加载顺序排列）
 const INLINE_STYLE_FILES = [
@@ -196,9 +199,27 @@ function readCompressedStyle(assetPath) {
   return css;
 }
 
-// 默认仅内联全站样式，文章目录和项目卡片由对应的页面模板引入。
-hexo.extend.helper.register('inline_styles', function inlineStyles(assetPath) {
-  return assetPath ? readCompressedStyle(assetPath) : INLINE_STYLE_FILES.map(readCompressedStyle).join('');
+// 公共样式在切页时一直保留。
+hexo.extend.helper.register('inline_styles', function inlineStyles() {
+  return INLINE_STYLE_FILES.map(readCompressedStyle).join('');
+});
+
+// 根据正文或首页实际展示的摘要决定是否需要高亮，统一跟随页面快照切换。
+hexo.extend.helper.register('inline_page_styles', function inlinePageStyles() {
+  const page = this.page;
+  const files = [];
+  const codeBlock = /<pre\b|<figure\b[^>]*\bhighlight\b/i;
+  const hasCode = this.is_home()
+    ? page.posts.toArray().some(function excerptHasCode(post) {
+        return codeBlock.test(post.excerpt);
+      })
+    : codeBlock.test(page.content);
+  if (hasCode) files.push('css/highlight.css');
+  if (this.is_post() && page.toc !== false && /<h[2-4]\b/i.test(page.content)) {
+    files.push('css/post-toc.css');
+  }
+  if (page.layout === 'projects') files.push('css/projects.css');
+  return files.map(readCompressedStyle).join('');
 });
 
 // 构建期直接内联主题内的小型 SVG 图标，消除页眉与页脚的多余 HTTP 请求
@@ -282,9 +303,54 @@ hexo.extend.helper.register('live2d_config', function live2dConfig() {
   return Object.assign({}, live2d, { preload });
 });
 
+// 读取 Hexo 实际生成的标签页，直接复用排序、标题和日期格式，不从首页反推列表。
+hexo.extend.filter.register('after_generate', async function prepareTagPages() {
+  tagPages.clear();
+  const perPage = hexo.config.tag_generator.per_page;
+  for (const tag of hexo.locals.get('tags').toArray()) {
+    if (!tag.length || (perPage > 0 && tag.length > perPage)) continue;
+
+    const stream = hexo.route.get(tag.path);
+    if (!stream) continue;
+    let html = '';
+    for await (const chunk of stream.setEncoding('utf8')) html += chunk;
+
+    // 只缓存无分页的标准标签列表，复杂页面仍按原链接访问。
+    const main = html.match(/<main class="container">[\s\S]*?<\/main>/);
+    if (!main || !main[0].includes('class="archive tag-archive"') || html.includes('class="paginator"')) continue;
+    const head = html.slice(0, html.indexOf('</head>'));
+    const meta = head.match(/<title>[\s\S]*?<\/title>|<meta (?:name="description"|property="og:(?:title|description|url)")[^>]*>/g);
+    if (!meta) continue;
+    const content = meta.join('') + main[0];
+    if (Buffer.byteLength(content) <= TAG_PAGE_BUDGET) tagPages.set(tag.path, content);
+  }
+});
+
+// 只为当前页中实际出现的标签分配预算。超限时跳过整项，后续小标签仍可利用剩余空间。
+hexo.extend.helper.register('inline_tag_pages', function inlineTagPages() {
+  if (!this.is_home() && !this.is_post()) return '';
+  const posts = this.is_home() ? this.page.posts.toArray() : [this.page];
+  const seen = new Set();
+  let remaining = TAG_PAGE_BUDGET;
+  let html = '';
+  for (const post of posts) {
+    for (const tag of post.tags.toArray()) {
+      if (seen.has(tag.path) || !tagPages.has(tag.path)) continue;
+      seen.add(tag.path);
+      const href = escapeAttrValue(this.url_for(tag.path));
+      const template = '<template data-pjax-tag="' + href + '">' + tagPages.get(tag.path) + '</template>';
+      const bytes = Buffer.byteLength(template);
+      if (bytes > remaining) continue;
+      html += template;
+      remaining -= bytes;
+    }
+  }
+  return html;
+});
+
 // 让独立样式地址与页面使用相同的压缩内容。
 hexo.extend.filter.register('after_generate', function compressThemeCss() {
-  for (const assetPath of ['css/theme.css', 'css/post-toc.css', 'css/projects.css']) {
+  for (const assetPath of ['css/theme.css', 'css/highlight.css', 'css/post-toc.css', 'css/projects.css']) {
     hexo.route.set(assetPath, readCompressedStyle(assetPath));
   }
 });
