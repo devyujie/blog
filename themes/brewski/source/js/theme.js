@@ -5,12 +5,22 @@ var __cachedHeaderHeight = -1
 var __themeAssets = window.__themeAssets || {}
 var __live2dOptions = __themeAssets.live2d || {}
 var __postTocCleanup = null
-var __giscusObserver = null
+// 文章侧栏目录与小猫仅在桌面宽度启用。
+var __compactViewport = window.matchMedia('(max-width: 1200px)')
 var __pjaxBound = false
-var __pjaxLoading = false
+var __pjaxNavigationTimer = null
 var __pjaxNavigationId = 0
 var __pjaxCurrentPath = null
 var __pjaxCache = new Map()
+// 直达和站内切换共用这份元数据清单，切到非文章页时清掉文章时间。
+var __pjaxMetaSelectors = [
+    'meta[name="description"]',
+    'meta[property="og:title"]',
+    'meta[property="og:description"]',
+    'meta[property="og:url"]',
+    'meta[property="article:published_time"]',
+    'meta[property="article:modified_time"]'
+]
 var __pjaxCacheLimit = 24
 var __pjaxCacheTtlMs = 30 * 60 * 1000
 var __pjaxWarmLimit = 3
@@ -48,18 +58,6 @@ function scheduleIdle(callback, timeoutMs, fallbackMs) {
     return function cancelTimeout() {
         window.clearTimeout(timerId)
     }
-}
-
-/**
- * 等待页面 load 完成后再执行回调，避免非关键任务抢占首屏资源
- * @param {Function} callback 页面加载完成后的回调
- */
-function runAfterWindowLoad(callback) {
-    if (document.readyState === 'complete') {
-        callback()
-        return
-    }
-    window.addEventListener('load', callback, { once: true })
 }
 
 /**
@@ -397,146 +395,89 @@ function getPjaxCacheKey(url) {
 }
 
 /**
- * 写入 PJAX LRU 缓存，超出容量时淘汰最早条目
- * @param {string} key 缓存键
- * @param {{ html?: string, doc?: Document|null, snapshot?: Object|null, at?: number }} entry 缓存条目
+ * 只保留切换时需要的节点和页面信息。首个页面还在显示，必须克隆；
+ * 预取页来自惰性模板，可以直接取下节点，释放其余页面结构。
  */
-function setPjaxCache(key, entry) {
-    if (!key || !entry || (!entry.html && !entry.snapshot)) return
-    entry.at = Date.now()
-    if (__pjaxCache.has(key)) {
-        __pjaxCache.delete(key)
-    }
-    __pjaxCache.set(key, entry)
-    if (__pjaxCache.size <= __pjaxCacheLimit) return
-    var firstKey = __pjaxCache.keys().next().value
-    if (firstKey) {
-        __pjaxCache.delete(firstKey)
-    }
-}
+function createPjaxSnapshot(source) {
+    var root = source.querySelector('#swup')
+    var main = root && root.querySelector('main.container')
+    var footer = root && root.querySelector('footer')
+    if (!main || !footer) throw new Error('找不到站内导航的页面容器')
 
-/**
- * 读取并刷新 PJAX 缓存命中项的 LRU 顺序
- * @param {URL} url 目标 URL
- * @returns {Object|null} 有效缓存项
- */
-function getCachedPjaxEntry(url) {
-    var key = getPjaxCacheKey(url)
-    if (!key || !__pjaxCache.has(key)) return null
-    var entry = __pjaxCache.get(key)
-    if (!entry || (!entry.html && !entry.snapshot) || Date.now() - entry.at > __pjaxCacheTtlMs) {
-        __pjaxCache.delete(key)
-        return null
-    }
-    __pjaxCache.delete(key)
-    __pjaxCache.set(key, entry)
-    return entry
-}
-
-/**
- * 为当前页面创建轻量 DOM/Meta 快照并写入缓存，确保用户点击后退或返回首页时 0ms 秒开
- */
-function cacheCurrentPageSnapshot() {
-    var currentUrl = createPjaxUrl(window.location.href)
-    if (!currentUrl) return
-    var key = getPjaxCacheKey(currentUrl)
-    if (!key || __pjaxCache.has(key)) return
-
-    var root = document.getElementById('swup')
-    var main = root ? root.querySelector('main.container') : null
-    var footer = root ? root.querySelector('footer') : null
-    if (!main || !footer) return
-
-    // 移除可能已注入的评论区 iframe 与二维码弹出层，保持干净快照
-    var footerClone = footer.cloneNode(true)
-    var giscusBox = footerClone.querySelector('#giscus-container')
-    if (giscusBox) {
-        giscusBox.innerHTML = ''
-        giscusBox.removeAttribute('data-loaded')
-    }
-    var openedPopovers = footerClone.querySelectorAll('.wx-qrcode-popover')
-    for (var i = 0; i < openedPopovers.length; i += 1) {
-        openedPopovers[i].parentNode.removeChild(openedPopovers[i])
-    }
-
-    var metaSelectors = [
-        'meta[name="description"]',
-        'meta[property="og:title"]',
-        'meta[property="og:description"]',
-        'meta[property="og:url"]',
-        'meta[property="article:published_time"]',
-        'meta[property="article:modified_time"]'
-    ]
+    var title = source.querySelector('title')
+    var styles = source.querySelector('#page-inline-css')
     var metas = {}
-    for (var j = 0; j < metaSelectors.length; j += 1) {
-        var selector = metaSelectors[j]
-        var el = document.head.querySelector(selector)
-        if (el) {
-            metas[selector] = el.getAttribute('content') || ''
-        }
+    for (var i = 0; i < __pjaxMetaSelectors.length; i += 1) {
+        var selector = __pjaxMetaSelectors[i]
+        var meta = source.querySelector(selector)
+        if (meta) metas[selector] = meta.content
     }
 
-    setPjaxCache(key, {
-        snapshot: {
-            title: document.title,
-            metas: metas,
-            mainNode: main.cloneNode(true),
-            footerNode: footerClone
+    if (source === document) {
+        main = main.cloneNode(true)
+        footer = footer.cloneNode(true)
+        // 首帧期间用户可能已经展开二维码，返回页面时保持收起状态。
+        var trigger = footer.querySelector('.wx-tooltip-trigger.is-open')
+        if (trigger) {
+            trigger.classList.remove('is-open')
+            trigger.setAttribute('aria-expanded', 'false')
         }
-    })
-}
-
-/**
- * 解析 PJAX 拉取的 HTML：预先剥离 style/link/script，减少 DOMParser 解析耗时与内存占用
- * @param {string} html 原始页面 HTML
- * @returns {Document|null} 解析后的轻量文档
- */
-function parsePjaxDocument(html) {
-    try {
-        var clean = html
-            .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
-            .replace(/<link\b[^>]*>/gi, '')
-            .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-        return new DOMParser().parseFromString(clean, 'text/html')
-    } catch (err) {
-        return null
+    } else {
+        // 切页只插入内容，脚本由全局入口统一管理。
+        root.querySelectorAll('script, style, link').forEach(function removeAsset(node) {
+            node.remove()
+        })
+        main.remove()
+        footer.remove()
+    }
+    return {
+        title: title ? title.textContent : '',
+        pageCss: styles ? styles.textContent : '',
+        metas: metas,
+        mainNode: main,
+        footerNode: footer
     }
 }
 
-/**
- * 在主线程空闲时预解析已拉取的 HTML，点击切换时省去同步解析耗时
- * @param {string} key 缓存键
- */
-function preparePjaxEntry(key) {
-    scheduleIdle(function parseEntryInIdle() {
-        var entry = __pjaxCache.get(key)
-        if (entry && entry.html && !entry.doc) {
-            entry.doc = parsePjaxDocument(entry.html)
-        }
-    }, 2000, 80)
+/** 保存页面快照，优先淘汰最久未访问的页面。 */
+function setPjaxCache(key, snapshot) {
+    __pjaxCache.delete(key)
+    __pjaxCache.set(key, { snapshot: snapshot, at: Date.now() })
+    if (__pjaxCache.size > __pjaxCacheLimit) {
+        __pjaxCache.delete(__pjaxCache.keys().next().value)
+    }
 }
 
-/**
- * 请求目标页 HTML 并复用同 URL 在途请求，防止预取与点击重复下载
- * @param {URL} url 目标 URL 对象
- * @returns {Promise<string>} HTML 文本 Promise
- */
-function requestPjaxHtml(url) {
+/** 预取和点击都检查过期时间，避免缓存过期后无法重新预取。 */
+function getCachedPjaxEntry(key) {
+    var entry = __pjaxCache.get(key)
+    if (!entry) return null
+    __pjaxCache.delete(key)
+    if (Date.now() - entry.at > __pjaxCacheTtlMs) return null
+    __pjaxCache.set(key, entry)
+    return entry.snapshot
+}
+
+/** 同一地址只请求、解析一次。模板内容不挂进页面，预取时不执行脚本。 */
+function requestPjaxHtml(url, priority) {
     var key = getPjaxCacheKey(url)
     if (__pjaxInFlight[key]) return __pjaxInFlight[key]
 
-    var request = fetch(url.href, { credentials: 'same-origin' }).then(function(response) {
-        if (!response.ok) {
-            throw new Error('PJAX request failed: ' + response.status)
-        }
-        return response.text()
-    }).then(function(html) {
-        setPjaxCache(key, { html: html, doc: null })
-        preparePjaxEntry(key)
-        return html
-    }).finally(function() {
-        delete __pjaxInFlight[key]
-    })
+    var request = fetch(url.href, { credentials: 'same-origin', priority: priority })
+        .then(function readPage(response) {
+            if (!response.ok) throw new Error('站内页面请求失败 ' + response.status)
+            return response.text()
+        })
+        .then(function preparePage(html) {
+            var template = document.createElement('template')
+            template.innerHTML = html
+            var snapshot = createPjaxSnapshot(template.content)
+            setPjaxCache(key, snapshot)
+            return snapshot
+        })
+        .finally(function releaseRequest() {
+            delete __pjaxInFlight[key]
+        })
 
     __pjaxInFlight[key] = request
     return request
@@ -570,19 +511,13 @@ function isPjaxEligibleLink(link) {
     return true
 }
 
-/**
- * 按条件触发单个链接的 PJAX 后台预取
- * @param {string|URL} href 目标地址
- * @returns {boolean} 是否实际发起了新预取
- */
-function prefetchPjaxUrl(href) {
-    if (!shouldPrefetchPjax()) return false
-    var url = typeof href === 'string' ? createPjaxUrl(href) : href
-    if (!url) return false
+/** 后台预取只占用空闲带宽，用户主动指向的顶栏链接优先。 */
+function prefetchPjaxUrl(url, priority) {
     var key = getPjaxCacheKey(url)
-    if (!key || __pjaxCache.has(key) || __pjaxInFlight[key]) return false
+    if (getCachedPjaxEntry(key) || __pjaxInFlight[key]) return false
 
-    requestPjaxHtml(url).catch(function() {})
+    // 预取失败不影响当前页，下次点击仍会正常请求。
+    requestPjaxHtml(url, priority).catch(function ignorePrefetchError() {})
     return true
 }
 
@@ -641,50 +576,26 @@ function syncMetaValue(nextContent, selector, removeIfMissing) {
     currentMeta.setAttribute('content', nextContent)
 }
 
-/**
- * 将解析后的新文档标题与 SEO meta 同步到当前页面 head
- * @param {Document} nextDoc 目标页面文档
- */
-function syncDocumentHead(nextDoc) {
-    if (!nextDoc || !nextDoc.head) return
-    if (nextDoc.title) {
-        document.title = nextDoc.title
-    }
-
-    var readMeta = function(selector) {
-        var el = nextDoc.head.querySelector(selector)
-        return el ? (el.getAttribute('content') || '') : null
-    }
-
-    syncMetaValue(readMeta('meta[name="description"]'), 'meta[name="description"]', false)
-    syncMetaValue(readMeta('meta[property="og:title"]'), 'meta[property="og:title"]', false)
-    syncMetaValue(readMeta('meta[property="og:description"]'), 'meta[property="og:description"]', false)
-    syncMetaValue(readMeta('meta[property="og:url"]'), 'meta[property="og:url"]', false)
-    syncMetaValue(readMeta('meta[property="article:published_time"]'), 'meta[property="article:published_time"]', true)
-    syncMetaValue(readMeta('meta[property="article:modified_time"]'), 'meta[property="article:modified_time"]', true)
-}
-
-/**
- * 将缓存快照中的标题与 meta 同步到当前页面 head
- * @param {{ title: string, metas: Object }} snapshot 页面快照
- */
+/** 恢复标题、元数据及页面独有的样式，公共样式始终留在原位。 */
 function syncSnapshotHead(snapshot) {
-    if (!snapshot) return
-    if (snapshot.title) {
-        document.title = snapshot.title
+    document.title = snapshot.title
+    for (var i = 0; i < __pjaxMetaSelectors.length; i += 1) {
+        var selector = __pjaxMetaSelectors[i]
+        var value = snapshot.metas[selector]
+        syncMetaValue(value === undefined ? null : value, selector, selector.indexOf('article:') !== -1)
     }
 
-    var metas = snapshot.metas || {}
-    var readVal = function(selector) {
-        return Object.prototype.hasOwnProperty.call(metas, selector) ? metas[selector] : null
+    var pageStyle = document.getElementById('page-inline-css')
+    if (!snapshot.pageCss) {
+        if (pageStyle) pageStyle.remove()
+        return
     }
-
-    syncMetaValue(readVal('meta[name="description"]'), 'meta[name="description"]', false)
-    syncMetaValue(readVal('meta[property="og:title"]'), 'meta[property="og:title"]', false)
-    syncMetaValue(readVal('meta[property="og:description"]'), 'meta[property="og:description"]', false)
-    syncMetaValue(readVal('meta[property="og:url"]'), 'meta[property="og:url"]', false)
-    syncMetaValue(readVal('meta[property="article:published_time"]'), 'meta[property="article:published_time"]', true)
-    syncMetaValue(readVal('meta[property="article:modified_time"]'), 'meta[property="article:modified_time"]', true)
+    if (!pageStyle) {
+        pageStyle = document.createElement('style')
+        pageStyle.id = 'page-inline-css'
+        document.head.appendChild(pageStyle)
+    }
+    if (pageStyle.textContent !== snapshot.pageCss) pageStyle.textContent = snapshot.pageCss
 }
 
 /**
@@ -742,7 +653,6 @@ function scrollToHash(hash) {
  * @param {boolean} isLoading 是否处于加载态
  */
 function setPjaxLoading(isLoading) {
-    __pjaxLoading = !!isLoading
     var root = document.getElementById('swup')
     if (!root) return
     if (__pjaxLoadingTimer) {
@@ -750,7 +660,7 @@ function setPjaxLoading(isLoading) {
         __pjaxLoadingTimer = null
     }
 
-    if (__pjaxLoading) {
+    if (isLoading) {
         __pjaxLoadingTimer = window.setTimeout(function() {
             root.classList.add('is-pjax-loading')
         }, 120)
@@ -814,6 +724,7 @@ function initLogoScrollTop() {
         var href = logoLink.getAttribute('href') || '/'
         var target = extractPathname(href)
         if (normalizePathname(window.location.pathname) === normalizePathname(target)) {
+            cancelPendingNavigation()
             window.scrollTo(0, 0)
             return
         }
@@ -828,112 +739,15 @@ function initLogoScrollTop() {
 }
 
 /**
- * 动态注入 Giscus 评论区脚本
- * @param {Element} container Giscus 挂载容器
- */
-function loadGiscus(container) {
-    if (!container) return
-    if (container.getAttribute('data-loaded') === '1') return
-
-    var repo = container.getAttribute('data-repo')
-    if (!repo) return
-
-    var script = document.createElement('script')
-    script.src = 'https://giscus.app/client.js'
-    script.async = true
-
-    var attrs = [
-        'data-repo',
-        'data-repo-id',
-        'data-category',
-        'data-category-id',
-        'data-mapping',
-        'data-strict',
-        'data-reactions-enabled',
-        'data-emit-metadata',
-        'data-input-position',
-        'data-theme',
-        'data-lang',
-        'data-loading'
-    ]
-
-    for (var i = 0; i < attrs.length; i += 1) {
-        var key = attrs[i]
-        var value = container.getAttribute(key)
-        if (value) {
-            script.setAttribute(key, value)
-        }
-    }
-
-    container.innerHTML = ''
-    container.appendChild(script)
-    container.setAttribute('data-loaded', '1')
-}
-
-/**
- * 清理尚未触发的 Giscus 懒加载观察器，防止 PJAX 切页泄漏
- */
-function cleanupGiscusObserver() {
-    if (__giscusObserver) {
-        __giscusObserver.disconnect()
-        __giscusObserver = null
-    }
-}
-
-/**
- * 一次性向 <head> 注入 Giscus 预连接提示，加速 PJAX 跳转文章页后的 TLS 握手
- */
-function ensureGiscusPreconnect() {
-    if (document.getElementById('giscus-preconnect')) return
-    var link = document.createElement('link')
-    link.id = 'giscus-preconnect'
-    link.rel = 'preconnect'
-    link.href = 'https://giscus.app'
-    link.crossOrigin = 'anonymous'
-    document.head.appendChild(link)
-}
-
-/**
- * 初始化 Giscus 评论区：默认在首帧绘制后立即后台加载，用户读文章期间即可完成渲染，滑到底部零等待
- */
-function initGiscus() {
-    cleanupGiscusObserver()
-    var container = document.getElementById('giscus-container')
-    if (!container) return
-
-    ensureGiscusPreconnect()
-
-    var loading = (container.getAttribute('data-loading') || 'eager').toLowerCase()
-    if (loading !== 'lazy' || typeof window.IntersectionObserver !== 'function') {
-        runAfterFirstPaint(function() {
-            var current = document.getElementById('giscus-container')
-            if (current === container) {
-                loadGiscus(container)
-            }
-        })
-        return
-    }
-
-    __giscusObserver = new IntersectionObserver(function(entries) {
-        for (var i = 0; i < entries.length; i += 1) {
-            if (!entries[i].isIntersecting) continue
-            loadGiscus(container)
-            cleanupGiscusObserver()
-            return
-        }
-    }, { rootMargin: '800px 0px' })
-
-    __giscusObserver.observe(container)
-}
-
-/**
  * 按 ID 幂等动态加载外部脚本，多个调用方共用同一次下载
  * @param {string} id 脚本 DOM ID
  * @param {string} src 脚本地址
+ * @param {string} [priority] 可选的下载优先级，装饰性脚本使用 low
  * @returns {Promise<void>} 加载完成 Promise
  */
-function ensureScriptOnce(id, src) {
-    return new Promise(function(resolve, reject) {
+function ensureScriptOnce(id, src, priority) {
+    // 脚本下载期间复用同一个节点和加载结果。
+    return new Promise(function loadScript(resolve, reject) {
         var existed = document.getElementById(id)
         if (existed) {
             if (existed.getAttribute('data-loaded') === '1') {
@@ -947,100 +761,51 @@ function ensureScriptOnce(id, src) {
 
         var script = document.createElement('script')
         script.id = id
+        script.async = true
+        if (priority) script.fetchPriority = priority
         script.src = src
-        script.defer = true
-        script.addEventListener('load', function() {
+        // 标记已下载的模块，后续页面可以直接使用。
+        script.addEventListener('load', function markLoaded() {
             script.setAttribute('data-loaded', '1')
             resolve()
         }, { once: true })
-        script.addEventListener('error', reject, { once: true })
+        // 失败的节点不能留在页面上，否则下一次请求会一直等不到事件。
+        script.addEventListener('error', function removeFailedScript(error) {
+            script.remove()
+            reject(error)
+        }, { once: true })
         document.head.appendChild(script)
     })
 }
 
-/**
- * 监听并平稳展示 Live2D 容器，仅观察 document.body 直接子节点以杜绝全树回调开销
- * @param {{ width: number, height: number }} displayOptions 展示宽高
- */
-function revealLive2DWidget(displayOptions) {
-    var expectedWidth = displayOptions && Number.isFinite(displayOptions.width) ? displayOptions.width : 150
-    var expectedHeight = displayOptions && Number.isFinite(displayOptions.height) ? displayOptions.height : 300
-
-    var applyWidgetBounds = function(widget) {
-        if (!widget) return
-        widget.style.maxWidth = expectedWidth + 'px'
-        widget.style.maxHeight = expectedHeight + 'px'
-        widget.style.overflow = 'hidden'
-
-        var canvas = widget.querySelector('canvas')
-        if (!canvas) return
-        canvas.style.width = '100%'
-        canvas.style.height = '100%'
-        canvas.style.maxWidth = '100%'
-        canvas.style.maxHeight = '100%'
-    }
-
-    var shouldWaitForStableSize = function(widget) {
-        if (!widget) return false
-        var rect = widget.getBoundingClientRect()
-        if (!rect || !rect.width || !rect.height) return true
-        if (rect.width > expectedWidth * 2.5 || rect.height > expectedHeight * 2.5) return true
-        if (rect.width > window.innerWidth * 0.95 || rect.height > window.innerHeight * 0.95) return true
-        return false
-    }
-
-    var markReady = function(widget, retries) {
-        if (!widget) return
-        if (widget.getAttribute('data-live2d-ready') === '1') return
-
-        applyWidgetBounds(widget)
-
-        var currentRetries = Number.isFinite(retries) ? retries : 0
-        if (currentRetries < 12 && shouldWaitForStableSize(widget)) {
-            window.setTimeout(function() {
-                markReady(widget, currentRetries + 1)
-            }, 50)
-            return
-        }
-
-        window.requestAnimationFrame(function() {
-            applyWidgetBounds(widget)
-            widget.classList.add('live2d-ready')
-            widget.setAttribute('data-live2d-ready', '1')
-        })
-    }
-
-    var existed = document.getElementById('live2d-widget')
-    if (existed) {
-        markReady(existed, 0)
-        return
-    }
-
-    if (!document.body || typeof window.MutationObserver !== 'function') return
-
-    var observer = new MutationObserver(function() {
+/** 画布边界由主题样式固定，组件挂载后只显示一次，避免反复测量布局。 */
+function revealLive2DWidget() {
+    // 组件分块异步挂载，找到容器后立即停止观察。
+    function revealWidget() {
         var widget = document.getElementById('live2d-widget')
         if (!widget) return
-        markReady(widget, 0)
         observer.disconnect()
-    })
+        window.clearTimeout(stopTimer)
+        widget.classList.add('live2d-ready')
+    }
 
-    // #live2d-widget 直接挂载在 document.body 下，无需 subtree: true
-    observer.observe(document.body, { childList: true })
-    window.setTimeout(function() {
+    var observer = new MutationObserver(revealWidget)
+    // 分块下载失败时也要释放监听。成功挂载会立即取消该定时器。
+    var stopTimer = window.setTimeout(function stopWatchingWidget() {
         observer.disconnect()
-        markReady(document.getElementById('live2d-widget'), 0)
-    }, 6000)
+    }, 120000)
+    observer.observe(document.body, { childList: true })
+    revealWidget()
 }
 
 /**
- * 判断当前环境是否需要加载 Live2D（移动端关闭展示或弱网省流量时直接跳过，0 字节下载）
+ * 判断当前环境是否需要加载 Live2D（手机、平板和省流量环境直接跳过）
  * @returns {boolean} 是否加载 Live2D
  */
 function shouldLoadLive2D() {
     if (!__live2dOptions || !__live2dOptions.enable) return false
     if (!__live2dOptions.script || !__live2dOptions.model) return false
-    if (__live2dOptions.mobile === false && window.innerWidth <= 760) return false
+    if (__compactViewport.matches) return false
     if (!shouldPrefetchPjax()) return false
     return true
 }
@@ -1060,118 +825,61 @@ function runAfterFirstPaint(callback) {
 }
 
 /**
- * 并行预热 Live2D 脚本分块、模型数据与贴图，打平原本 4 级串行瀑布流且不重复下载
- * @param {{ fetch?: string[], images?: string[] }} preload 构建期解析出的模型资源清单
- * @returns {Promise<void>} 所有预热请求完成（或失败兜底）后的 Promise
+ * 首屏绘制后由浏览器低优先级预加载分块、模型和贴图。
+ * 页面不读取二进制响应，组件可直接消费与实际请求类型一致的预加载资源。
  */
 function warmLive2DAssets(preload) {
-    if (!preload) return Promise.resolve()
-
-    var tasks = []
-    var fetchUrls = Array.isArray(preload.fetch) ? preload.fetch : []
-    var imageUrls = Array.isArray(preload.images) ? preload.images : []
-
-    if (typeof window.fetch === 'function') {
-        for (var i = 0; i < fetchUrls.length; i += 1) {
-            tasks.push(
-                fetch(fetchUrls[i], { credentials: 'same-origin', priority: 'low' })
-                    .then(function(res) { return res.arrayBuffer() })
-                    .catch(function() {})
-            )
-        }
+    for (var i = 0; i < preload.length; i += 1) {
+        var asset = preload[i]
+        var link = document.createElement('link')
+        link.rel = 'preload'
+        link.as = asset.as
+        link.href = asset.href
+        link.fetchPriority = 'low'
+        // 模型由 XHR 获取，纹理由匿名跨域图片加载。脚本分块使用普通 script。
+        if (asset.as !== 'script') link.crossOrigin = 'anonymous'
+        document.head.appendChild(link)
     }
-
-    for (var j = 0; j < imageUrls.length; j += 1) {
-        tasks.push(new Promise(function(resolve) {
-            var img = new Image()
-            // Live2D WebGL 纹理以匿名 CORS 方式加载，保持一致才能直接命中缓存
-            img.crossOrigin = 'anonymous'
-            img.onload = resolve
-            img.onerror = resolve
-            img.src = imageUrls[j]
-        }))
-    }
-
-    if (!tasks.length) return Promise.resolve()
-    return Promise.all(tasks).then(function() {})
 }
 
-/**
- * 在首屏首帧绘制完成后立刻并行拉取并初始化 Live2D：零阻塞 FCP、小猫单轮并行秒出、移动端 0 字节
- */
+/** 只在首次页面绘制后启动小猫，不参与正文、切页的等待链。 */
 function initLive2D() {
     if (!shouldLoadLive2D()) return
+    var options = __live2dOptions
+    if (options.once && window.__live2dInitialized) return
 
-    var width = parseInt(__live2dOptions.width, 10)
-    var height = parseInt(__live2dOptions.height, 10)
-    var resolvedWidth = Number.isFinite(width) ? width : 150
-    var resolvedHeight = Number.isFinite(height) ? height : 300
-    var displayOptions = { width: resolvedWidth, height: resolvedHeight }
+    // 主脚本下载的同时预热所需资源，任意一项较慢都不会推迟调用 init。
+    warmLive2DAssets(options.preload)
+    ensureScriptOnce('live2d-widget-script', options.script, 'low').then(function mountLive2D() {
+        // 下载期间切到后台时暂停初始化，用户回到当前页后继续。
+        if (document.hidden) {
+            document.addEventListener('visibilitychange', mountLive2D, { once: true })
+            return
+        }
+        if (!shouldLoadLive2D() || document.getElementById('live2d-widget')) return
 
-    if (document.documentElement && document.documentElement.style) {
-        document.documentElement.style.setProperty('--live2d-widget-width', resolvedWidth + 'px')
-        document.documentElement.style.setProperty('--live2d-widget-height', resolvedHeight + 'px')
-    }
-
-    var onlyOnce = __live2dOptions.once !== false
-    var existingWidget = document.getElementById('live2d-widget')
-    if (onlyOnce && window.__live2dInitialized && existingWidget) {
-        revealLive2DWidget(displayOptions)
-        return
-    }
-
-    runAfterFirstPaint(function startLive2D() {
-        if (!shouldLoadLive2D()) return
-
-        // 主脚本与分块/模型/贴图同时并行拉取，消除 4 级串行瀑布
-        var warmPromise = warmLive2DAssets(__live2dOptions.preload)
-        var scriptPromise = ensureScriptOnce('live2d-widget-script', __live2dOptions.script)
-
-        // 最多等预热 600ms，防止极慢网络拖慢初始化，正常网络下可直接全部命中缓存
-        var boundedWarm = Promise.race([
-            warmPromise,
-            new Promise(function(resolve) { window.setTimeout(resolve, 600) })
-        ])
-
-        Promise.all([scriptPromise, boundedWarm]).then(function() {
-            if (!window.L2Dwidget || typeof window.L2Dwidget.init !== 'function') return
-
-            var widget = document.getElementById('live2d-widget')
-            if (widget) {
-                window.__live2dInitialized = true
-                revealLive2DWidget(displayOptions)
-                return
+        // 使用配置中的固定尺寸，挂载时无需读取布局或轮询画布大小。
+        document.documentElement.style.setProperty('--live2d-widget-width', options.width + 'px')
+        document.documentElement.style.setProperty('--live2d-widget-height', options.height + 'px')
+        window.L2Dwidget.init({
+            model: { jsonPath: options.model },
+            display: {
+                position: options.position,
+                width: options.width,
+                height: options.height,
+                hOffset: options.hOffset,
+                vOffset: options.vOffset
+            },
+            mobile: { show: options.mobile, scale: options.scale },
+            react: {
+                opacityDefault: options.opacityDefault,
+                opacityOnHover: options.opacityOnHover
             }
-
-            revealLive2DWidget(displayOptions)
-
-            var hOffset = parseInt(__live2dOptions.hOffset, 10)
-            var vOffset = parseInt(__live2dOptions.vOffset, 10)
-            var scale = typeof __live2dOptions.scale === 'number' ? __live2dOptions.scale : parseFloat(__live2dOptions.scale)
-
-            window.L2Dwidget.init({
-                model: { jsonPath: __live2dOptions.model },
-                display: {
-                    position: __live2dOptions.position || 'right',
-                    width: resolvedWidth,
-                    height: resolvedHeight,
-                    hOffset: Number.isFinite(hOffset) ? hOffset : 0,
-                    vOffset: Number.isFinite(vOffset) ? vOffset : -20
-                },
-                mobile: {
-                    show: __live2dOptions.mobile !== false,
-                    scale: Number.isFinite(scale) ? scale : 0.8
-                },
-                react: {
-                    opacityDefault: Number.isFinite(__live2dOptions.opacityDefault) ? __live2dOptions.opacityDefault : 0.7,
-                    opacityOnHover: Number.isFinite(__live2dOptions.opacityOnHover) ? __live2dOptions.opacityOnHover : 0.2
-                }
-            })
-            window.__live2dInitialized = true
-
-            window.setTimeout(function() { revealLive2DWidget(displayOptions) }, 120)
-            window.setTimeout(function() { revealLive2DWidget(displayOptions) }, 420)
-        }).catch(function() {})
+        })
+        window.__live2dInitialized = true
+        revealLive2DWidget()
+    }).catch(function reportWidgetError(error) {
+        console.warn('小猫加载失败', error)
     })
 }
 
@@ -1298,585 +1006,32 @@ function initHeadingAnchors() {
     }
 }
 
-/**
- * 二分查找当前滚动阈值对应的最后一个已越过标题下标
- * @param {number[]} tops 递增的标题顶部坐标数组
- * @param {number} threshold 当前滚动阈值
- * @returns {number} 命中的标题索引
- */
-function findActiveHeadingIndex(tops, threshold) {
-    var low = 0
-    var high = tops.length - 1
-    var result = 0
-
-    while (low <= high) {
-        var mid = (low + high) >> 1
-        if (tops[mid] <= threshold) {
-            result = mid
-            low = mid + 1
-        } else {
-            high = mid - 1
-        }
-    }
-
-    return result
-}
-
-/**
- * 初始化文章目录（TOC）：优先复用构建期 SSR DOM，采用二分 scroll-spy、边界剪枝指针追踪与 rAF 节流
- */
-function initPostToc() {
+/** 仅在存在可见目录时加载交互，手机和平板不请求目录脚本。 */
+function syncPostToc() {
     if (typeof __postTocCleanup === 'function') {
         __postTocCleanup()
         __postTocCleanup = null
     }
 
-    var tocRegion = document.querySelector('.post-toc-region')
-    if (!tocRegion) return
+    if (__compactViewport.matches) return
+    var region = document.querySelector('.post-toc-region')
+    if (!region) return
 
-    var tocSystem = tocRegion.querySelector('.post-toc-system')
-    var railList = tocRegion.querySelector('.post-toc-rail-list')
-    var panel = tocRegion.querySelector('.post-toc-panel')
-    var listWrap = tocRegion.querySelector('.post-toc-list-wrap')
-    var indicator = tocRegion.querySelector('.post-toc-indicator')
-    var list = tocRegion.querySelector('.post-toc-list')
-    var content = document.querySelector('.post-main .post-content') || document.querySelector('.post-content')
-    if (!tocSystem || !railList || !panel || !listWrap || !list || !content) return
-
-    var items = []
-    var existingPanelItems = list.querySelectorAll('.post-toc-item')
-    var existingRailItems = railList.querySelectorAll('.post-toc-rail-item')
-
-    // 优先直接绑定构建期生成的静态目录 DOM，彻底省去客户端节点创建与重排
-    if (existingPanelItems.length && existingPanelItems.length === existingRailItems.length) {
-        for (var k = 0; k < existingPanelItems.length; k += 1) {
-            var pLi = existingPanelItems[k]
-            var rLi = existingRailItems[k]
-            var pLink = pLi.querySelector('.post-toc-link')
-            var rLink = rLi.querySelector('.post-toc-rail-link')
-            var targetId = pLink ? pLink.getAttribute('data-toc-target') : ''
-            var targetHeading = targetId ? document.getElementById(targetId) : null
-            if (!pLink || !rLink || !targetHeading) continue
-
-            items.push({
-                id: targetId,
-                panelLi: pLi,
-                panelLink: pLink,
-                railLi: rLi,
-                railLink: rLink,
-                heading: targetHeading
-            })
-        }
-    } else {
-        // 兼容无 SSR 目录的页面：使用 DocumentFragment 一次性批量挂载
-        var headings = content.querySelectorAll('h2, h3, h4')
-        if (!headings.length) {
-            tocRegion.style.display = 'none'
-            return
-        }
-
-        railList.innerHTML = ''
-        list.innerHTML = ''
-
-        var panelFrag = document.createDocumentFragment()
-        var railFrag = document.createDocumentFragment()
-        var usedIds = {}
-        var slugify = function(text) {
-            return text
-                .trim()
-                .toLowerCase()
-                .replace(/\s+/g, '-')
-                .replace(/[^\w\-\u4e00-\u9fff]/g, '')
-        }
-
-        for (var j = 0; j < headings.length; j += 1) {
-            var heading = headings[j]
-            var text = (heading.textContent || '').replace(/^#\s*/, '').trim()
-            if (!text) continue
-
-            var id = heading.id
-            if (!id) {
-                var base = slugify(text) || 'section'
-                var candidate = base
-                var count = 1
-                while (document.getElementById(candidate) || usedIds[candidate]) {
-                    count += 1
-                    candidate = base + '-' + count
-                }
-                heading.id = candidate
-                id = candidate
-            }
-            usedIds[id] = true
-
-            var level = parseInt(heading.tagName.replace('H', ''), 10) || 2
-            var panelLi = document.createElement('li')
-            panelLi.className = 'post-toc-item level-' + level
-            var panelLink = document.createElement('a')
-            panelLink.className = 'post-toc-link'
-            panelLink.href = '#' + id
-            panelLink.textContent = text
-            panelLink.setAttribute('data-toc-target', id)
-            panelLi.appendChild(panelLink)
-            panelFrag.appendChild(panelLi)
-
-            var railLi = document.createElement('li')
-            railLi.className = 'post-toc-rail-item level-' + level
-            var railLink = document.createElement('a')
-            railLink.className = 'post-toc-rail-link'
-            railLink.href = '#' + id
-            railLink.setAttribute('data-toc-target', id)
-            railLink.setAttribute('aria-label', text)
-            railLink.setAttribute('title', text)
-            railLi.appendChild(railLink)
-            railFrag.appendChild(railLi)
-
-            items.push({
-                id: id,
-                panelLi: panelLi,
-                panelLink: panelLink,
-                railLi: railLi,
-                railLink: railLink,
-                heading: heading
-            })
-        }
-
-        list.appendChild(panelFrag)
-        railList.appendChild(railFrag)
+    // 快速切页或横竖屏切换后，旧回调不可绑定新的目录。
+    function bindCurrentToc() {
+        if (!region.isConnected || __compactViewport.matches || __postTocCleanup) return
+        __postTocCleanup = window.initPostToc(region)
     }
 
-    if (!items.length) {
-        tocRegion.style.display = 'none'
+    if (window.initPostToc) {
+        bindCurrentToc()
         return
     }
-
-    var prefersReducedMotion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)').matches : false
-    var railMediaQuery = window.matchMedia ? window.matchMedia('(max-width: 1200px)') : null
-    var isRailMode = function() {
-        return railMediaQuery ? !railMediaQuery.matches : false
-    }
-
-    var smoothScrollTo = function(targetY, duration) {
-        var start = window.scrollY || document.documentElement.scrollTop || 0
-        var distance = targetY - start
-        if (Math.abs(distance) < 1) return
-
-        var startTime = null
-        var step = function(timestamp) {
-            if (!startTime) startTime = timestamp
-            var progress = Math.min((timestamp - startTime) / duration, 1)
-            var eased = 1 - Math.pow(1 - progress, 3)
-            window.scrollTo(0, Math.round(start + distance * eased))
-            if (progress < 1) {
-                window.requestAnimationFrame(step)
-            }
-        }
-
-        window.requestAnimationFrame(step)
-    }
-
-    var alignToHash = function() {
-        if (!window.location || !window.location.hash) return
-        scrollToHash(window.location.hash)
-    }
-
-    var headingTops = []
-    var lastActiveIndex = -1
-    var refreshHeadingTops = function() {
-        headingTops = new Array(items.length)
-        var scrollTop = window.scrollY || document.documentElement.scrollTop || 0
-        for (var i = 0; i < items.length; i += 1) {
-            headingTops[i] = items[i].heading.getBoundingClientRect().top + scrollTop
-        }
-    }
-
-    var updateIndicator = function(activeItem) {
-        if (!indicator || !activeItem) return
-        var offset = activeItem.panelLi.offsetTop - list.scrollTop
-        indicator.style.transform = 'translateY(' + offset + 'px)'
-        indicator.style.height = Math.max(activeItem.panelLi.offsetHeight - 4, 10) + 'px'
-    }
-
-    var ensureVisible = function(activeItem) {
-        var top = activeItem.panelLi.offsetTop
-        var bottom = top + activeItem.panelLi.offsetHeight
-        if (top < list.scrollTop + 6) {
-            list.scrollTop = Math.max(top - 6, 0)
-            return
-        }
-        if (bottom > list.scrollTop + list.clientHeight - 6) {
-            list.scrollTop = bottom - list.clientHeight + 6
-        }
-    }
-
-    var updateActive = function(force) {
-        if (window.__isProgrammaticScroll) return
-        if (!headingTops.length) {
-            refreshHeadingTops()
-        }
-        var scrollTop = window.scrollY || document.documentElement.scrollTop || 0
-        var activeIndex = findActiveHeadingIndex(headingTops, scrollTop + 140)
-
-        // 活跃标题未变化时直接短路，避免滚动帧中任何 DOM 读写
-        if (!force && activeIndex === lastActiveIndex) return
-
-        if (lastActiveIndex >= 0 && items[lastActiveIndex]) {
-            items[lastActiveIndex].panelLi.classList.remove('is-active')
-            items[lastActiveIndex].railLi.classList.remove('is-active')
-        } else {
-            for (var i = 0; i < items.length; i += 1) {
-                items[i].panelLi.classList.remove('is-active')
-                items[i].railLi.classList.remove('is-active')
-            }
-        }
-
-        lastActiveIndex = activeIndex
-        var active = items[activeIndex] || items[0]
-        active.panelLi.classList.add('is-active')
-        active.railLi.classList.add('is-active')
-
-        // 桌面宽屏下 .post-toc-panel 为 display:none，跳过对隐藏面板的布局读取
-        if (!isRailMode()) {
-            ensureVisible(active)
-            updateIndicator(active)
-        }
-    }
-
-    var HINT_OPEN_DELAY = 120
-    var HINT_CLOSE_DELAY = 80
-    var ENGAGE_PADDING = 40
-    var railGeometry = null
-    var pointerFrame = null
-    var resizeFrame = null
-    var lastPointerEvent = null
-    var hoverIndex = -1
-    var isEngaged = false
-    var hintLocked = false
-    var hintOpenTimer = null
-    var hintCloseTimer = null
-    var lastEngageValue = -1
-    var hint = tocRegion.querySelector('.post-toc-hint')
-
-    // 目录条固定在右侧，只在初始化与窗口变化时批量测量一次
-    var refreshRailGeometry = function() {
-        railGeometry = null
-        if (!isRailMode() || !hint || !items.length) return
-
-        var bounds = railList.getBoundingClientRect()
-        if (!bounds.height) return
-        var centers = new Array(items.length)
-        for (var i = 0; i < items.length; i += 1) {
-            var rect = items[i].railLi.getBoundingClientRect()
-            centers[i] = rect.top + rect.height / 2 - bounds.top
-        }
-        railGeometry = {
-            left: bounds.left,
-            right: bounds.right,
-            top: bounds.top,
-            bottom: bounds.bottom,
-            centers: centers
-        }
-    }
-
-    var clearHintTimers = function() {
-        if (hintOpenTimer) {
-            window.clearTimeout(hintOpenTimer)
-            hintOpenTimer = null
-        }
-        if (hintCloseTimer) {
-            window.clearTimeout(hintCloseTimer)
-            hintCloseTimer = null
-        }
-    }
-
-    var syncHint = function() {
-        if (hoverIndex < 0 || !railGeometry) return
-        hint.textContent = items[hoverIndex].panelLink.textContent
-        hint.style.setProperty('--hint-y', railGeometry.centers[hoverIndex] + 'px')
-    }
-
-    var openHint = function() {
-        if (hoverIndex < 0) return
-        syncHint()
-        tocSystem.classList.remove('is-hint-locked')
-        tocSystem.classList.add('is-hint-open')
-    }
-
-    var closeHint = function() {
-        if (tocSystem.matches && tocSystem.matches(':focus-within')) return
-        tocSystem.classList.remove('is-hint-open')
-        tocSystem.classList.remove('is-hint-locked')
-    }
-
-    var scheduleHintOpen = function() {
-        if (hintLocked || hoverIndex < 0 || hintOpenTimer || tocSystem.classList.contains('is-hint-open')) return
-        hintOpenTimer = window.setTimeout(function() {
-            hintOpenTimer = null
-            openHint()
-        }, HINT_OPEN_DELAY)
-    }
-
-    var scheduleHintClose = function() {
-        hintLocked = false
-        if (tocSystem.classList.contains('is-hint-open')) {
-            if (!hintCloseTimer) {
-                hintCloseTimer = window.setTimeout(function() {
-                    hintCloseTimer = null
-                    closeHint()
-                }, HINT_CLOSE_DELAY)
-            }
-            return
-        }
-        tocSystem.classList.remove('is-hint-locked')
-    }
-
-    // 仅更新旧热区与新热区周围最多 5 个刻度，避免大文章全量切换 class
-    var setHoverIndex = function(index) {
-        if (index === hoverIndex) return
-        var prevIndex = hoverIndex
-        hoverIndex = index
-
-        if (prevIndex >= 0) {
-            var pStart = Math.max(0, prevIndex - 2)
-            var pEnd = Math.min(items.length - 1, prevIndex + 2)
-            for (var p = pStart; p <= pEnd; p += 1) {
-                items[p].railLi.classList.remove('is-peak', 'is-near', 'is-mid')
-            }
-        }
-
-        if (index >= 0) {
-            var start = Math.max(0, index - 2)
-            var end = Math.min(items.length - 1, index + 2)
-            for (var i = start; i <= end; i += 1) {
-                var distance = Math.abs(i - index)
-                if (distance === 0) items[i].railLi.classList.add('is-peak')
-                else if (distance === 1) items[i].railLi.classList.add('is-near')
-                else if (distance === 2) items[i].railLi.classList.add('is-mid')
-            }
-        }
-
-        if (tocSystem.classList.contains('is-hint-open')) syncHint()
-    }
-
-    var locatePointer = function(event) {
-        var x = event.clientX
-        var y = event.clientY
-        if (x < railGeometry.left - ENGAGE_PADDING || x > railGeometry.right ||
-            y < railGeometry.top || y > railGeometry.bottom) {
-            return null
-        }
-
-        var localY = y - railGeometry.top
-        var nearest = 0
-        var nearestDistance = Infinity
-        for (var i = 0; i < railGeometry.centers.length; i += 1) {
-            var distance = Math.abs(railGeometry.centers[i] - localY)
-            if (distance < nearestDistance) {
-                nearestDistance = distance
-                nearest = i
-            }
-        }
-
-        var engage = 1 - Math.max(0, Math.min(1, (railGeometry.left - x) / ENGAGE_PADDING))
-        return { index: nearest, engage: engage }
-    }
-
-    var updatePointerState = function() {
-        pointerFrame = null
-        var event = lastPointerEvent
-        lastPointerEvent = null
-        if (!event) return
-
-        var zone = (document.visibilityState === 'hidden' || !railGeometry) ? null : locatePointer(event)
-        if (!zone) {
-            if (hintOpenTimer) {
-                window.clearTimeout(hintOpenTimer)
-                hintOpenTimer = null
-            }
-            isEngaged = false
-            tocSystem.classList.remove('is-engaged')
-            setHoverIndex(-1)
-            scheduleHintClose()
-            return
-        }
-
-        isEngaged = true
-        tocSystem.classList.add('is-engaged')
-        var engage = Math.round(zone.engage * 20) / 20
-        if (engage !== lastEngageValue) {
-            lastEngageValue = engage
-            tocSystem.style.setProperty('--rail-engage', String(engage))
-        }
-        setHoverIndex(zone.index)
-        scheduleHintOpen()
-    }
-
-    var onPointerMove = function(event) {
-        if (!railGeometry) return
-        if (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen') return
-
-        // 指针远离监控热区且未处于激活态时直接剪枝，不调度任何 rAF
-        if (!isEngaged && (
-            event.clientX < railGeometry.left - ENGAGE_PADDING ||
-            event.clientX > railGeometry.right ||
-            event.clientY < railGeometry.top ||
-            event.clientY > railGeometry.bottom
-        )) {
-            return
-        }
-
-        lastPointerEvent = event
-        if (!pointerFrame) {
-            pointerFrame = window.requestAnimationFrame(updatePointerState)
-        }
-    }
-
-    var onPointerLeave = function() {
-        if (pointerFrame) {
-            window.cancelAnimationFrame(pointerFrame)
-            pointerFrame = null
-        }
-        lastPointerEvent = null
-        clearHintTimers()
-        isEngaged = false
-        tocSystem.classList.remove('is-engaged')
-        setHoverIndex(-1)
-        scheduleHintClose()
-    }
-
-    var onFocusIn = function(event) {
-        if (!isRailMode() || !hint) return
-        clearHintTimers()
-        hintLocked = false
-        for (var i = 0; i < items.length; i += 1) {
-            if (items[i].railLink === event.target) {
-                setHoverIndex(i)
-                isEngaged = true
-                tocSystem.classList.add('is-engaged')
-                openHint()
-                return
-            }
-        }
-    }
-
-    var onFocusOut = function() {
-        window.setTimeout(closeHint, 0)
-    }
-
-    var navigateToItem = function(item, event) {
-        if (event.defaultPrevented) return
-        if (event.button !== 0) return
-        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-
-        event.preventDefault()
-
-        var headerOffset = getHeaderHeight(false)
-        var target = item.heading.getBoundingClientRect().top + (window.scrollY || document.documentElement.scrollTop || 0) - headerOffset
-        if (target < 0) target = 0
-
-        if (prefersReducedMotion) {
-            window.scrollTo(0, target)
-        } else {
-            smoothScrollTo(target, 450)
-        }
-
-        if ((typeof event.detail === 'number' ? event.detail > 0 : true) && event.currentTarget && typeof event.currentTarget.blur === 'function') {
-            event.currentTarget.blur()
-        }
-
-        if (item.id) {
-            window.history.pushState(null, '', '#' + item.id)
-        }
-
-        if (isRailMode()) {
-            clearHintTimers()
-            hintLocked = true
-            tocSystem.classList.remove('is-hint-open')
-            tocSystem.classList.add('is-hint-locked')
-        }
-    }
-
-    // 通过单个事件委托处理全部目录项点击，不再为每个标题单独绑定 2 个监听器
-    var itemById = {}
-    for (var m = 0; m < items.length; m += 1) {
-        itemById[items[m].id] = items[m]
-    }
-    var onTocClick = function(event) {
-        var link = event.target && event.target.closest ? event.target.closest('a[data-toc-target]') : null
-        if (!link) return
-        var item = itemById[link.getAttribute('data-toc-target')]
-        if (!item) return
-        navigateToItem(item, event)
-    }
-
-    var onResize = function() {
-        if (resizeFrame) return
-        resizeFrame = window.requestAnimationFrame(function() {
-            resizeFrame = null
-            getHeaderHeight(true)
-            refreshHeadingTops()
-            refreshRailGeometry()
-            updateActive(true)
+    ensureScriptOnce('post-toc-script', __themeAssets.postToc)
+        .then(bindCurrentToc)
+        .catch(function reportTocError(error) {
+            console.warn('文章目录交互加载失败', error)
         })
-    }
-
-    var onLoad = function() {
-        getHeaderHeight(true)
-        refreshHeadingTops()
-        refreshRailGeometry()
-        updateActive(true)
-        alignToHash()
-    }
-
-    var unregisterScroll = registerScrollHandler(function() {
-        updateActive(false)
-    })
-    window.addEventListener('resize', onResize, { passive: true })
-    window.addEventListener('load', onLoad)
-    window.addEventListener('hashchange', alignToHash)
-    document.addEventListener('pointermove', onPointerMove, { passive: true })
-    document.documentElement.addEventListener('mouseleave', onPointerLeave)
-    window.addEventListener('blur', onPointerLeave)
-    tocSystem.addEventListener('focusin', onFocusIn)
-    tocSystem.addEventListener('focusout', onFocusOut)
-    tocSystem.addEventListener('click', onTocClick)
-
-    // 仅对未自带固有尺寸的外部图片监听 load 以修正标题坐标
-    var contentImages = content.querySelectorAll('img')
-    for (var n = 0; n < contentImages.length; n += 1) {
-        var image = contentImages[n]
-        if (image.complete || (image.hasAttribute('width') && image.hasAttribute('height'))) continue
-        image.addEventListener('load', onResize, { once: true })
-        image.addEventListener('error', onResize, { once: true })
-    }
-
-    __postTocCleanup = function() {
-        unregisterScroll()
-        window.removeEventListener('resize', onResize)
-        window.removeEventListener('load', onLoad)
-        window.removeEventListener('hashchange', alignToHash)
-        if (pointerFrame) {
-            window.cancelAnimationFrame(pointerFrame)
-            pointerFrame = null
-        }
-        if (resizeFrame) {
-            window.cancelAnimationFrame(resizeFrame)
-            resizeFrame = null
-        }
-        clearHintTimers()
-        document.removeEventListener('pointermove', onPointerMove)
-        document.documentElement.removeEventListener('mouseleave', onPointerLeave)
-        window.removeEventListener('blur', onPointerLeave)
-        tocSystem.removeEventListener('focusin', onFocusIn)
-        tocSystem.removeEventListener('focusout', onFocusOut)
-        tocSystem.removeEventListener('click', onTocClick)
-    }
-
-    refreshHeadingTops()
-    refreshRailGeometry()
-    updateActive(true)
-    if (window.location && window.location.hash) {
-        window.setTimeout(alignToHash, 0)
-    }
 }
 
 /**
@@ -1884,230 +1039,131 @@ function initPostToc() {
  */
 function initPageFeatures() {
     updateNavActiveState()
-    initGiscus()
+    if (window.initGiscus) window.initGiscus()
     initHeadingAnchors()
-    initPostToc()
+    syncPostToc()
     initVercountVisibility()
     initVercount()
-
-    if (!shouldPrefetchPjax()) return
-    runAfterWindowLoad(function() {
-        scheduleIdle(function() {
-            warmPjaxLinkCache(__pjaxWarmLimit)
-        }, 2000, 500)
-    })
 }
 
-/**
- * 在空闲期低优先级预热顶栏尚未缓存的关键导航页面，修复缓存命中时误计数的缺陷
- * @param {number} limit 本次最多发起的新预取数量
- */
+/** 等首帧显示后再低优先级预取其他顶栏页，避开正在浏览的地址。 */
 function warmPjaxLinkCache(limit) {
     if (!shouldPrefetchPjax()) return
     var links = document.querySelectorAll('.site-header .nav-list-link')
-    if (!links || !links.length) return
-    var max = Number.isFinite(limit) ? limit : __pjaxWarmLimit
-    if (max <= 0) return
-
-    var currentRoute = getRouteKeyFromUrl(new URL(window.location.href))
     var count = 0
-    for (var i = 0; i < links.length && count < max; i += 1) {
+    for (var i = 0; i < links.length && count < limit; i += 1) {
         var link = links[i]
         if (!isPjaxEligibleLink(link)) continue
-        var nextUrl = createPjaxUrl(link.getAttribute('href'))
-        if (!nextUrl || getRouteKeyFromUrl(nextUrl) === currentRoute) continue
-        if (prefetchPjaxUrl(nextUrl)) {
-            count += 1
-        }
+        var url = createPjaxUrl(link.href)
+        if (getRouteKeyFromUrl(url) === __pjaxCurrentPath) continue
+        if (prefetchPjaxUrl(url, 'low')) count += 1
     }
 }
 
-/**
- * 绑定 PJAX 意图预取：pointerdown 零延迟拉取（加速移动端）、pointerenter 40ms 防抖、focusin 即时预取
- */
+/** 顶栏悬停、触屏按下和键盘聚焦立即预取，划过文章列表时仍防抖。 */
 function initPjaxPrefetch() {
     if (__pjaxPrefetchBound) return
 
-    // 按下即拉取：覆盖移动端触屏与桌面点击，利用按下到抬手的 60-150ms 提前下载
-    document.addEventListener('pointerdown', function(event) {
-        if (!shouldPrefetchPjax()) return
-        if (event.button && event.button !== 0) return
-        var link = event.target && event.target.closest ? event.target.closest('a') : null
+    // 只在进入链接本身时触发，忽略图标等子元素之间的移动。
+    function onIntent(event) {
+        var hover = event.type === 'pointerover'
+        if (hover && event.pointerType && event.pointerType !== 'mouse') return
+        if (event.button > 0 || !shouldPrefetchPjax()) return
+        var link = event.target.closest('a')
+        if (!link || (hover && link.contains(event.relatedTarget))) return
         if (!isPjaxEligibleLink(link)) return
-        prefetchPjaxUrl(link.getAttribute('href'))
-    }, { passive: true })
 
-    // 桌面鼠标悬停防抖 40ms 后预取，避免快速划过列表触发大量无效请求
-    document.addEventListener('pointerenter', function(event) {
-        if (!shouldPrefetchPjax()) return
-        var pointerType = (event && event.pointerType ? event.pointerType : '').toLowerCase()
-        if (pointerType && pointerType !== 'mouse') return
-        var link = event.target && event.target.closest ? event.target.closest('a') : null
-        if (!isPjaxEligibleLink(link)) return
-        if (link.classList.contains('post-title-link')) {
-            ensureGiscusPreconnect()
+        var url = createPjaxUrl(link.href)
+        if (getRouteKeyFromUrl(url) === __pjaxCurrentPath) return
+        clearTimeout(__pjaxHoverTimer)
+        if (!hover || link.classList.contains('nav-list-link')) {
+            prefetchPjaxUrl(url, 'high')
+            return
         }
-        var href = link.getAttribute('href')
-        if (__pjaxHoverTimer) {
-            window.clearTimeout(__pjaxHoverTimer)
-        }
-        __pjaxHoverTimer = window.setTimeout(function() {
-            __pjaxHoverTimer = null
-            prefetchPjaxUrl(href)
+
+        // 列表链接必须仍被鼠标指向，防止快速扫过时下载无关文章。
+        __pjaxHoverTimer = window.setTimeout(function prefetchHoveredArticle() {
+            if (link.matches(':hover') && shouldPrefetchPjax()) prefetchPjaxUrl(url, 'low')
         }, 40)
-    }, true)
+    }
 
-    document.addEventListener('pointerleave', function(event) {
-        if (!__pjaxHoverTimer) return
-        var target = event.target
-        if (target && target.tagName === 'A') {
-            window.clearTimeout(__pjaxHoverTimer)
-            __pjaxHoverTimer = null
-        }
-    }, true)
-
-    document.addEventListener('focusin', function(event) {
-        if (!shouldPrefetchPjax()) return
-        var link = event.target && event.target.closest ? event.target.closest('a') : null
-        if (!isPjaxEligibleLink(link)) return
-        prefetchPjaxUrl(link.getAttribute('href'))
-    }, true)
-
+    document.addEventListener('pointerdown', onIntent, { passive: true })
+    document.addEventListener('pointerover', onIntent, { passive: true })
+    document.addEventListener('focusin', onIntent)
     __pjaxPrefetchBound = true
 }
 
-/**
- * 替换当前页面的 main 与 footer 容器，优先使用节点克隆替代二次 innerHTML 解析
- * @param {{ mainNode: Element, footerNode: Element, nextDoc?: Document, snapshot?: Object }} payload 切换载荷
- * @returns {boolean} 是否替换成功
- */
-function swapPjaxContainers(payload) {
-    var currentRoot = document.getElementById('swup')
-    if (!currentRoot || !payload || !payload.mainNode || !payload.footerNode) return false
-
-    closeAllWxQrcodePopovers(null)
-    cleanupGiscusObserver()
-
-    if (typeof __postTocCleanup === 'function') {
-        __postTocCleanup()
-        __postTocCleanup = null
-    }
-
-    var currentMain = currentRoot.querySelector('main.container')
-    var currentFooter = currentRoot.querySelector('footer')
-    if (!currentMain || !currentFooter) return false
-
-    var importedMain = document.importNode(payload.mainNode, true)
-    var importedFooter = document.importNode(payload.footerNode, true)
-
-    currentMain.parentNode.replaceChild(importedMain, currentMain)
-    currentFooter.parentNode.replaceChild(importedFooter, currentFooter)
-
-    if (payload.nextDoc) {
-        syncDocumentHead(payload.nextDoc)
-    } else if (payload.snapshot) {
-        syncSnapshotHead(payload.snapshot)
-    }
-
-    return true
+/** 让之前的请求、超时任务和加载态同时失效，包括下一次导航命中缓存时。 */
+function cancelPendingNavigation() {
+    __pjaxNavigationId += 1
+    window.clearTimeout(__pjaxNavigationTimer)
+    __pjaxNavigationTimer = null
+    setPjaxLoading(false)
 }
 
-/**
- * 将缓存文档或快照应用到当前视图并完成历史记录与功能重绑定
- * @param {URL} nextUrl 目标 URL
- * @param {Object} entry PJAX 缓存条目
- * @param {number} navigationId 本次导航序号
- * @param {{ push?: boolean }} options 导航选项
- * @returns {boolean} 是否成功切换
- */
-function applyPjaxNavigation(nextUrl, entry, navigationId, options) {
+/** 在同一次更新中替换正文和页脚，保留顶栏和已初始化的小猫。 */
+function swapPjaxContainers(snapshot) {
+    var root = document.getElementById('swup')
+    syncSnapshotHead(snapshot)
+    root.replaceChildren(
+        document.importNode(snapshot.mainNode, true),
+        document.importNode(snapshot.footerNode, true)
+    )
+}
+
+/** 只让最近一次导航更新历史、当前页和滚动位置。 */
+function applyPjaxNavigation(nextUrl, snapshot, navigationId, options) {
     if (navigationId !== __pjaxNavigationId) return false
-
-    var applied = false
-    if (entry.snapshot) {
-        applied = swapPjaxContainers({
-            mainNode: entry.snapshot.mainNode,
-            footerNode: entry.snapshot.footerNode,
-            snapshot: entry.snapshot
-        })
-    } else {
-        if (!entry.doc) entry.doc = parsePjaxDocument(entry.html)
-        var nextRoot = entry.doc ? entry.doc.getElementById('swup') : null
-        var nextMain = nextRoot ? nextRoot.querySelector('main.container') : null
-        var nextFooter = nextRoot ? nextRoot.querySelector('footer') : null
-        if (nextMain && nextFooter) {
-            applied = swapPjaxContainers({
-                mainNode: nextMain,
-                footerNode: nextFooter,
-                nextDoc: entry.doc
-            })
-        }
-    }
-
-    if (!applied) {
-        throw new Error('PJAX target not found')
-    }
-
-    if (options.push !== false) {
-        window.history.pushState({}, '', nextUrl.href)
-    }
+    swapPjaxContainers(snapshot)
+    if (options.push !== false) window.history.pushState({}, '', nextUrl.href)
     __pjaxCurrentPath = getRouteKeyFromUrl(nextUrl)
-
     initPageFeatures()
-
-    var nextHash = nextUrl.hash || ''
-    if (!scrollToHash(nextHash)) {
-        window.scrollTo(0, 0)
-    }
-
+    if (!scrollToHash(nextUrl.hash)) window.scrollTo(0, 0)
     return true
 }
 
-/**
- * 执行一次 PJAX 导航：命中缓存直接零网络切换，否则走同 URL 复用请求并带超时回退
- * @param {string} url 目标地址
- * @param {{ push?: boolean }} [options] 导航选项
- * @returns {Promise<boolean>} 导航是否成功
- */
+/** 缓存命中直接切换，未命中时复用在途请求。旧请求不得重定向或清掉新请求的加载态。 */
 function navigateWithPjax(url, options) {
     options = options || {}
-
     var nextUrl = createPjaxUrl(url)
     if (!nextUrl) {
         window.location.href = url
         return Promise.resolve(false)
     }
 
-    var navigationId = ++__pjaxNavigationId
-    var cached = getCachedPjaxEntry(nextUrl)
+    cancelPendingNavigation()
+    var navigationId = __pjaxNavigationId
+    if (getRouteKeyFromUrl(nextUrl) === __pjaxCurrentPath && nextUrl.href === window.location.href) {
+        if (!scrollToHash(nextUrl.hash)) window.scrollTo(0, 0)
+        return Promise.resolve(true)
+    }
+
+    // 只有当前导航失败时才交还浏览器处理。
+    function openNormally() {
+        if (navigationId !== __pjaxNavigationId) return false
+        cancelPendingNavigation()
+        window.location.href = nextUrl.href
+        return false
+    }
+
+    var cached = getCachedPjaxEntry(getPjaxCacheKey(nextUrl))
     if (cached) {
         try {
-            applyPjaxNavigation(nextUrl, cached, navigationId, options)
-            return Promise.resolve(true)
+            return Promise.resolve(applyPjaxNavigation(nextUrl, cached, navigationId, options))
         } catch (error) {
-            window.location.href = nextUrl.href
-            return Promise.resolve(false)
+            return Promise.resolve(openNormally())
         }
     }
 
     setPjaxLoading(true)
-    var fallbackTimer = window.setTimeout(function() {
-        __pjaxNavigationId += 1
-        window.location.href = nextUrl.href
-    }, __pjaxNavigationTimeoutMs)
-
-    return requestPjaxHtml(nextUrl).then(function() {
-        var entry = __pjaxCache.get(getPjaxCacheKey(nextUrl))
-        return applyPjaxNavigation(nextUrl, entry, navigationId, options)
-    }).catch(function() {
-        if (navigationId !== __pjaxNavigationId) return false
-        window.location.href = nextUrl.href
-        return false
-    }).finally(function() {
-        window.clearTimeout(fallbackTimer)
-        if (navigationId === __pjaxNavigationId) {
-            setPjaxLoading(false)
-        }
+    __pjaxNavigationTimer = window.setTimeout(openNormally, __pjaxNavigationTimeoutMs)
+    return requestPjaxHtml(nextUrl, 'high').then(function showPage(snapshot) {
+        return applyPjaxNavigation(nextUrl, snapshot, navigationId, options)
+    }).catch(openNormally).finally(function finishNavigation() {
+        if (navigationId !== __pjaxNavigationId) return
+        window.clearTimeout(__pjaxNavigationTimer)
+        __pjaxNavigationTimer = null
+        setPjaxLoading(false)
     })
 }
 
@@ -2120,9 +1176,18 @@ function initPjaxNavigation() {
     if (typeof window.fetch !== 'function') return
     if (!window.history || typeof window.history.pushState !== 'function') return
 
-    __pjaxCurrentPath = getRouteKeyFromUrl(new URL(window.location.href))
-    cacheCurrentPageSnapshot()
+    var initialUrl = new URL(window.location.href)
+    __pjaxCurrentPath = getRouteKeyFromUrl(initialUrl)
     initPjaxPrefetch()
+
+    // 首屏显示后才复制初始页面。极早点击已经完成切换时，不把新页面写入旧地址。
+    runAfterFirstPaint(function prepareNavigation() {
+        warmPjaxLinkCache(__pjaxWarmLimit)
+        var key = getPjaxCacheKey(initialUrl)
+        if (__pjaxCurrentPath === getRouteKeyFromUrl(initialUrl) && !__pjaxCache.has(key)) {
+            setPjaxCache(key, createPjaxSnapshot(document))
+        }
+    })
 
     document.addEventListener('click', function(event) {
         var link = event.target && event.target.closest ? event.target.closest('a') : null
@@ -2135,6 +1200,7 @@ function initPjaxNavigation() {
     window.addEventListener('popstate', function() {
         var currentRouteKey = getRouteKeyFromUrl(new URL(window.location.href))
         if (__pjaxCurrentPath && currentRouteKey === __pjaxCurrentPath) {
+            cancelPendingNavigation()
             if (!scrollToHash(window.location.hash || '')) {
                 window.scrollTo(0, 0)
             }
@@ -2158,9 +1224,15 @@ function initPage() {
     initLogoScrollTop()
     initWxQrcodePopover()
     initImagePreviewDelegate()
+    // 缩窄窗口时解绑目录，恢复桌面宽度后再按需启动小猫。
+    __compactViewport.addEventListener('change', function syncDesktopFeatures() {
+        syncPostToc()
+        if (!__compactViewport.matches) runAfterFirstPaint(initLive2D)
+    })
     initPjaxNavigation()
     initPageFeatures()
-    initLive2D()
+    // 首屏内容先显示，小猫下载不阻塞页面初始化。
+    if (!__compactViewport.matches) runAfterFirstPaint(initLive2D)
 }
 
 if (document.readyState === 'loading') {

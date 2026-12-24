@@ -11,6 +11,6 @@ if theme.google_analytics
             var s = document.getElementsByTagName('script')[0]; s.parentNode.insertBefore(ga, s);
         })();
 
-script.
-    var __themeAssets = !{JSON.stringify({ live2d: live2d_config(), mediumZoom: asset_url('vendor/medium-zoom/medium-zoom.min.js') })}
+if theme.giscus && theme.giscus.enable
+    script(defer src=asset_url('js/giscus.js'))
 script(defer src=asset_url('js/theme.js') fetchpriority='high')

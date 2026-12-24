@@ -28,6 +28,7 @@ if page && page.updated
 
 link(rel='icon', href=url_for(theme.favicon))
 link(rel='alternate', type='application/rss+xml', title=config.title + ' RSS Feed', href=url_for('rss.xml'))
+include scripts.pug
 style#theme-inline-css!= inline_styles()
 
 block head_extra

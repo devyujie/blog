@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 
 const assetVersions = new Map();
-const inlineStyleCache = { signature: '', css: '' };
+const inlineStyleCache = new Map();
 const inlineSvgCache = new Map();
 const live2dModelCache = new Map();
 
@@ -182,32 +182,23 @@ hexo.extend.helper.register('asset_url', function assetUrl(assetPath) {
   return `${publicPath}?v=${assetVersions.get(file).version}`;
 });
 
-// 构建期合并并压缩核心 CSS，直接内联到 <head> 消除首屏样式网络往返
-hexo.extend.helper.register('inline_styles', function inlineStyles() {
-  const themeSourceDir = getThemeSourceDir();
-  const files = [];
-  const sigParts = [];
-
-  for (let i = 0; i < INLINE_STYLE_FILES.length; i += 1) {
-    const filePath = path.join(themeSourceDir, INLINE_STYLE_FILES[i]);
-    const stat = fs.statSync(filePath);
-    files.push(filePath);
-    sigParts.push(`${filePath}:${stat.mtimeMs}:${stat.size}`);
+// 每个源文件只压缩一次，直接访问 CSS 和内联样式共用缓存。
+function readCompressedStyle(assetPath) {
+  const file = path.join(getThemeSourceDir(), assetPath);
+  const stat = fs.statSync(file);
+  const cached = inlineStyleCache.get(file);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.css;
   }
 
-  const signature = sigParts.join('|');
-  if (inlineStyleCache.signature === signature && inlineStyleCache.css) {
-    return inlineStyleCache.css;
-  }
+  const css = minifyCss(fs.readFileSync(file, 'utf8'));
+  inlineStyleCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, css });
+  return css;
+}
 
-  const merged = files
-    .map((filePath) => fs.readFileSync(filePath, 'utf8'))
-    .join('\n');
-  const minified = minifyCss(merged);
-
-  inlineStyleCache.signature = signature;
-  inlineStyleCache.css = minified;
-  return minified;
+// 默认仅内联全站样式，文章目录和项目卡片由对应的页面模板引入。
+hexo.extend.helper.register('inline_styles', function inlineStyles(assetPath) {
+  return assetPath ? readCompressedStyle(assetPath) : INLINE_STYLE_FILES.map(readCompressedStyle).join('');
 });
 
 // 构建期直接内联主题内的小型 SVG 图标，消除页眉与页脚的多余 HTTP 请求
@@ -243,12 +234,12 @@ hexo.extend.helper.register('live2d_config', function live2dConfig() {
 
   const isLocal = (target) => /^\//.test(target);
   const toUrl = (target) => (isLocal(target) ? this.url_for(target.replace(/^\//, '')) : target);
-  const fetchUrls = [];
-  const imageUrls = [];
+  // 预加载的资源类型与组件最终发起的请求保持一致。
+  const preload = [];
 
   if (path.posix.basename(live2d.script) === 'L2Dwidget.min.js') {
     const chunkPath = path.posix.join(path.posix.dirname(live2d.script), 'L2Dwidget.0.min.js');
-    fetchUrls.push(toUrl(chunkPath));
+    preload.push({ as: 'script', href: toUrl(chunkPath) });
   }
 
   if (live2d.model && isLocal(live2d.model)) {
@@ -273,33 +264,27 @@ hexo.extend.helper.register('live2d_config', function live2dConfig() {
         const modelDir = path.posix.dirname(live2d.model);
         const resolveModelUrl = (rel) => this.url_for(path.posix.join(modelDir, rel).replace(/^\/+/, ''));
 
-        fetchUrls.push(toUrl(live2d.model));
-        if (model.model) fetchUrls.push(resolveModelUrl(model.model));
-        if (model.pose) fetchUrls.push(resolveModelUrl(model.pose));
+        preload.push({ as: 'fetch', href: toUrl(live2d.model) });
+        if (model.model) preload.push({ as: 'fetch', href: resolveModelUrl(model.model) });
+        if (model.pose) preload.push({ as: 'fetch', href: resolveModelUrl(model.pose) });
         if (model.motions && Array.isArray(model.motions.idle) && model.motions.idle[0] && model.motions.idle[0].file) {
-          fetchUrls.push(resolveModelUrl(model.motions.idle[0].file));
+          preload.push({ as: 'fetch', href: resolveModelUrl(model.motions.idle[0].file) });
         }
         if (Array.isArray(model.textures)) {
           for (let i = 0; i < model.textures.length; i += 1) {
-            imageUrls.push(resolveModelUrl(model.textures[i]));
+            preload.push({ as: 'image', href: resolveModelUrl(model.textures[i]) });
           }
         }
       }
     }
   }
 
-  return Object.assign({}, live2d, {
-    preload: {
-      fetch: fetchUrls,
-      images: imageUrls
-    }
-  });
+  return Object.assign({}, live2d, { preload });
 });
 
-// 构建期同步压缩 theme.css 路由输出，供任何外部直访样式地址使用
+// 让独立样式地址与页面使用相同的压缩内容。
 hexo.extend.filter.register('after_generate', function compressThemeCss() {
-  const cssFile = path.join(getThemeSourceDir(), 'css', 'theme.css');
-  if (!fs.existsSync(cssFile)) return;
-  const rawCss = fs.readFileSync(cssFile, 'utf8');
-  hexo.route.set('css/theme.css', minifyCss(rawCss));
+  for (const assetPath of ['css/theme.css', 'css/post-toc.css', 'css/projects.css']) {
+    hexo.route.set(assetPath, readCompressedStyle(assetPath));
+  }
 });

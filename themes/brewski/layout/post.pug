@@ -8,6 +8,8 @@ block description
     meta(name='description', content=desc)
 
 block head_extra
+    if page.toc !== false && /<h[2-4]\b/i.test(page.content)
+        style#page-inline-css!= inline_styles('css/post-toc.css')
     if theme.giscus && theme.giscus.enable
         link(rel='preconnect', href='https://giscus.app', crossorigin)
         link(rel='preload', href='https://giscus.app/client.js', as='script')

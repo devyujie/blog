@@ -7,6 +7,9 @@ block description
     - var desc = page.desc || page.title + ' - ' + config.title;
     meta(name='description', content=desc)
 
+block head_extra
+    style#page-inline-css!= inline_styles('css/projects.css')
+
 block container
     include mixins/project.pug
     - var projects = (site.data && site.data.projects) ? site.data.projects : []

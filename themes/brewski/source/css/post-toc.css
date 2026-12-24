@@ -1,0 +1,157 @@
+.post-toc-region {
+  position: fixed;
+  top: calc(var(--site-header-height) + 6.5rem);
+  right: 2.2rem;
+  left: auto;
+  z-index: 900;
+  font-size: 0.88rem;
+  contain: layout style;
+}
+
+.post-toc-system {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.58rem;
+}
+
+.post-toc-system > .post-toc-panel {
+  display: none;
+}
+
+.post-toc-rail {
+  position: relative;
+  z-index: 2;
+}
+
+.post-toc-rail-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 每一项是一块 12px 高的点击区域，可见的横条只有 2px 高 */
+.post-toc-rail-item {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  height: 12px;
+}
+
+.post-toc-rail-link {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 100%;
+  height: 100%;
+  color: transparent;
+}
+
+.post-toc-rail-link::after {
+  content: "";
+  display: block;
+  width: 1.06rem;
+  height: 2px;
+  border-radius: 2px;
+  background: #d5d9df;
+  opacity: 0.58;
+  transform-origin: right center;
+  /* --rail-scale-target 由离指针的远近决定，--rail-engage 随指针靠近从 0 到 1 */
+  transform: scaleX(calc(1 + (var(--rail-scale-target, 1) - 1) * var(--rail-engage, 1)));
+  transition:
+    transform 0.15s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.15s ease-out,
+    background-color 0.15s ease-out;
+}
+
+.post-toc-rail-item.level-3 .post-toc-rail-link::after {
+  width: 0.84rem;
+}
+
+.post-toc-rail-item.is-active .post-toc-rail-link::after {
+  width: 1.24rem;
+  background: #9e1900;
+  opacity: 1;
+}
+
+.post-toc-rail-item.level-3.is-active .post-toc-rail-link::after {
+  width: 1.08rem;
+}
+
+.post-toc-rail-link:focus-visible::after {
+  box-shadow: 0 0 0 3px rgba(158, 25, 0, 0.22);
+}
+
+/* 鼠标进入监控范围：最近的横条放大、相邻的依次减小 */
+.post-toc-system.is-engaged .post-toc-rail-link::after {
+  opacity: 0.72;
+  background: #aeb6c2;
+}
+
+.post-toc-system.is-engaged .post-toc-rail-item.is-active .post-toc-rail-link::after {
+  background: #9e1900;
+}
+
+.post-toc-rail-item.is-mid .post-toc-rail-link::after {
+  --rail-scale-target: 1.25;
+}
+
+.post-toc-rail-item.is-near .post-toc-rail-link::after {
+  --rail-scale-target: 1.7;
+  opacity: 0.86;
+}
+
+.post-toc-rail-item.is-peak .post-toc-rail-link::after {
+  --rail-scale-target: 2.6;
+  opacity: 1;
+}
+
+/* 标题提示跟着鼠标对准的那条横条走；显示与收起由 JS 控制（带 120ms / 80ms 延迟） */
+.post-toc-hint {
+  position: absolute;
+  right: calc(100% + 2.25rem);
+  top: 0;
+  /* 让提示垂直居中对准横条，位置由 JS 通过 --hint-y 给出 */
+  margin-top: -1rem;
+  max-width: 16.6rem;
+  padding: 0.32rem 0.72rem;
+  border: 1px solid rgba(34, 40, 49, 0.08);
+  border-radius: 0.5rem;
+  background: #fff;
+  box-shadow: 0 4px 12px rgba(34, 40, 49, 0.07);
+  color: #393e46;
+  font-size: 0.86rem;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(var(--hint-y, 0px)) translateX(6px);
+  transition:
+    opacity 0.15s ease-out,
+    transform 0.15s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0.15s;
+  z-index: 1;
+}
+
+.post-toc-system.is-hint-open .post-toc-hint {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(var(--hint-y, 0px)) translateX(0);
+}
+
+.post-toc-system.is-hint-locked .post-toc-hint {
+  opacity: 0;
+  visibility: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .post-toc-rail-link::after {
+    transition: none;
+    transform: none;
+  }
+}

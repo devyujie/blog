@@ -15,7 +15,7 @@ copyright: # 版权信息
   url: https://bianyujie.cn # 版权拥有者链接
 
 giscus: # Giscus 评论系统配置
-  enable: true # 是否启用 Giscus
+  enable: false # 按需开启，关闭时不输出评论和加载脚本
   repo: devyujie/blog-commnts # GitHub 仓库 (格式: 用户名/仓库名)
   repo_id: R_kgDORK04Fg # 仓库 ID
   category: Announcements # 分类名称

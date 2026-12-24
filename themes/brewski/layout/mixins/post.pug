@@ -126,15 +126,6 @@ mixin post(item)
                             each tocItem, idx in tocItems
                                 li(class='post-toc-rail-item level-' + tocItem.level + (idx === 0 ? ' is-active' : ''))
                                     a.post-toc-rail-link(href='#' + tocItem.id, data-toc-target=tocItem.id, aria-label=tocItem.text, title=tocItem.text)
-                    nav.post-toc-panel(aria-label='文章目录')
-                        .post-toc-panel-head
-                            span.post-toc-title 文章目录
-                        .post-toc-list-wrap
-                            span.post-toc-indicator
-                            ol.post-toc-list
-                                each tocItem, idx in tocItems
-                                    li(class='post-toc-item level-' + tocItem.level + (idx === 0 ? ' is-active' : ''))
-                                        a.post-toc-link(href='#' + tocItem.id, data-toc-target=tocItem.id)= tocItem.text
                     .post-toc-hint(aria-hidden='true')
         article.post-block.post-main
             h1.post-title

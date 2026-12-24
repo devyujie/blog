@@ -615,10 +615,17 @@ hexo.extend.filter.register('after_render:html', function compressRenderedHtml(h
 // 构建期压缩主题自研 JS 路由输出，保持源码清晰可读的同时大幅减小线上体积
 hexo.extend.filter.register('after_generate', function compressThemeJs() {
   const themeSourceDir = hexo.theme.source_dir || path.join(hexo.theme.base_dir || hexo.theme_dir, 'source');
-  const jsFile = path.join(themeSourceDir, 'js', 'theme.js');
-  if (!fs.existsSync(jsFile)) return;
-  const rawJs = fs.readFileSync(jsFile, 'utf8');
-  hexo.route.set('js/theme.js', minifyJsPreserveLines(rawJs));
+  // 评论未启用时不发布可选模块，目录脚本只在有目录的页面按需使用。
+  const files = ['js/theme.js', 'js/post-toc.js'];
+  if (hexo.theme.config.giscus && hexo.theme.config.giscus.enable) {
+    files.push('js/giscus.js');
+  } else {
+    hexo.route.remove('js/giscus.js');
+  }
+  for (const file of files) {
+    const source = fs.readFileSync(path.join(themeSourceDir, file), 'utf8');
+    hexo.route.set(file, minifyJsPreserveLines(source));
+  }
 });
 
 // 从已渲染的正文 HTML 中提取 h2-h4 目录项，确保命中 db.json 增量构建时也能稳定输出 SSR 目录
