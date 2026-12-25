@@ -1,5 +1,5 @@
 {
-  "nodeVersion": "22.11.0",
+  "nodeVersion": "22.21.1",
   "redirects": [
     {
       "source": "$host",
@@ -25,7 +25,7 @@
         },
         {
           "key": "Cache-Control",
-          "value": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400"
+          "value": "public, max-age=0, must-revalidate"
         },
         {
           "key": "Strict-Transport-Security",
@@ -95,7 +95,7 @@
       "headers": [
         {
           "key": "Cache-Control",
-          "value": "public, max-age=60, s-maxage=3600, stale-while-revalidate=86400"
+          "value": "public, max-age=60, must-revalidate"
         }
       ]
     },
