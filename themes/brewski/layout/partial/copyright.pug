@@ -10,8 +10,8 @@
             != inline_svg('X_logo.svg', { width: 12, height: 12, 'aria-hidden': 'true' })
         a.github(href='https://github.com/devyujie', aria-label='GitHub')
             != inline_svg('Github_logo.svg', { width: 15, height: 15, 'aria-hidden': 'true' })
-        a.wechat.wx-tooltip-trigger(
-            href='javascript:void(0)'
+        button.wechat.wx-tooltip-trigger(
+            type='button'
             aria-label='微信公众号二维码'
             aria-expanded='false'
             data-wx-qrcode=asset_url('wx_qrcode.jpg')

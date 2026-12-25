@@ -29,6 +29,7 @@ var __pjaxWarmQueue = []
 var __pjaxWarmActive = 0
 var __pjaxWarmCancel = null
 var __pjaxNavigationTimeoutMs = 12000
+var __pjaxSlowTimeoutMs = 25000
 var __pjaxLoadingTimer = null
 var __pjaxPrefetchBound = false
 var __pjaxHoverTimer = null
@@ -40,6 +41,9 @@ var __vercountPvTimers = []
 var __vercountIdleCancel = null
 var __wxPopoverBound = false
 var __imagePreviewBound = false
+var __imageRecoveryBound = false
+var __imageRetryMax = 2
+var __imageRetryDelays = [1500, 3500]
 var __mediumZoomPromise = null
 
 /**
@@ -79,36 +83,55 @@ function getHeaderHeight(forceRefresh) {
 }
 
 /**
- * 判断当前网络和设备条件是否允许执行后台预取与装饰性资源加载
+ * 根据浏览器网络状态与设备条件划分四档：offline / poor（极弱网或省流量）/ slow（真正慢 3G）/ fast（正常网）
+ * 避免将普通高延迟代理宽带误判为弱网而停用桌面功能。
+ * @returns {'offline'|'poor'|'slow'|'fast'} 当前网络档位
+ */
+function getNetworkTier() {
+    if (typeof navigator === 'undefined') return 'fast'
+    if (navigator.onLine === false) return 'offline'
+
+    var connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection
+    if (connection) {
+        if (connection.saveData) return 'poor'
+        var effectiveType = (connection.effectiveType || '').toLowerCase()
+        if (effectiveType === 'slow-2g' || effectiveType === '2g') return 'poor'
+        if (effectiveType === '3g') {
+            if ((typeof connection.downlink === 'number' && connection.downlink > 0 && connection.downlink < 1.0) ||
+                (typeof connection.rtt === 'number' && connection.rtt >= 1000)) {
+                return 'slow'
+            }
+        }
+    }
+
+    if (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory > 0 && navigator.deviceMemory < 2) {
+        return 'poor'
+    }
+
+    return 'fast'
+}
+
+/**
+ * 判断当前网络和页面可见性是否允许执行预取请求
  * @returns {boolean} 是否适合预取
  */
 function shouldPrefetchPjax() {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false
-    if (typeof navigator === 'undefined') return true
-    if (navigator.onLine === false) return false
-
-    var connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection
-    if (!connection) return true
-    if (connection.saveData) return false
-
-    var effectiveType = (connection.effectiveType || '').toLowerCase()
-    if (effectiveType === 'slow-2g' || effectiveType === '2g') return false
-
-    if (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory > 0 && navigator.deviceMemory < 2) {
-        return false
-    }
-
-    return true
+    var tier = getNetworkTier()
+    return tier === 'fast' || tier === 'slow'
 }
 
 /**
- * 延迟到主线程空闲后注入 Vercount 阅读量脚本，避免争抢首屏带宽
+ * 延迟到主线程空闲后注入 Vercount 阅读量脚本，极弱网或省流量下跳过以礼让正文带宽
  */
 function initVercount() {
     if (typeof __vercountIdleCancel === 'function') {
         __vercountIdleCancel()
         __vercountIdleCancel = null
     }
+
+    var tier = getNetworkTier()
+    if (tier === 'poor' || tier === 'offline') return
 
     var hasCounter = document.getElementById('vercount_value_page_pv') ||
         document.getElementById('vercount_value_site_pv') ||
@@ -713,7 +736,8 @@ function initBackToTop() {
     button.addEventListener('click', scrollToTop)
 
     button.__backToTopBound = true
-    button.__toggleBackToTop()
+    // 等浏览器自然完成首帧布局后再读取 scrollY，彻底消除首屏 800ms+ 强制同步回流
+    runAfterFirstPaint(button.__toggleBackToTop)
 }
 
 /**
@@ -807,15 +831,16 @@ function revealLive2DWidget() {
 }
 
 /**
- * 判断当前环境是否需要加载 Live2D（手机、平板和省流量环境直接跳过）
+ * 判断当前环境是否需要加载 Live2D（手机、平板、极弱网及省流量跳过；慢 3G 延后加载而非禁用）
  * @returns {boolean} 是否加载 Live2D
  */
 function shouldLoadLive2D() {
     if (!__live2dOptions || !__live2dOptions.enable) return false
     if (!__live2dOptions.script || !__live2dOptions.model) return false
     if (__compactViewport.matches) return false
-    if (!shouldPrefetchPjax()) return false
-    return true
+    if (document.visibilityState === 'hidden') return false
+    var tier = getNetworkTier()
+    return tier === 'fast' || tier === 'slow'
 }
 
 /**
@@ -850,50 +875,60 @@ function warmLive2DAssets(preload) {
     }
 }
 
-/** 只在首次页面绘制后启动小猫，不参与正文、切页的等待链。 */
+/** 只在首次页面绘制后启动小猫（慢 3G 下延后至空闲期），不参与正文、切页的等待链。 */
 function initLive2D() {
     if (__live2dLoading || !shouldLoadLive2D()) return
     var options = __live2dOptions
     if (options.once && window.__live2dInitialized) return
 
-    // 主脚本下载的同时预热所需资源，任意一项较慢都不会推迟调用 init。
-    __live2dLoading = true
-    warmLive2DAssets(options.preload)
-    ensureScriptOnce('live2d-widget-script', options.script, 'low').then(function mountLive2D() {
-        // 下载期间切到后台时暂停初始化，用户回到当前页后继续。
-        if (document.hidden) {
-            document.addEventListener('visibilitychange', mountLive2D, { once: true })
-            return
-        }
-        if (!shouldLoadLive2D() || document.getElementById('live2d-widget')) return
-
-        // 使用配置中的固定尺寸，挂载时无需读取布局或轮询画布大小。
-        document.documentElement.style.setProperty('--live2d-widget-width', options.width + 'px')
-        document.documentElement.style.setProperty('--live2d-widget-height', options.height + 'px')
-        window.L2Dwidget.init({
-            model: { jsonPath: options.model },
-            display: {
-                position: options.position,
-                width: options.width,
-                height: options.height,
-                hOffset: options.hOffset,
-                vOffset: options.vOffset
-            },
-            mobile: { show: options.mobile, scale: options.scale },
-            react: {
-                opacityDefault: options.opacityDefault,
-                opacityOnHover: options.opacityOnHover
+    var startLoading = function() {
+        if (__live2dLoading || !shouldLoadLive2D()) return
+        if (options.once && window.__live2dInitialized) return
+        // 主脚本下载的同时预热所需资源，任意一项较慢都不会推迟调用 init。
+        __live2dLoading = true
+        warmLive2DAssets(options.preload)
+        ensureScriptOnce('live2d-widget-script', options.script, 'low').then(function mountLive2D() {
+            // 下载期间切到后台时暂停初始化，用户回到当前页后继续。
+            if (document.hidden) {
+                document.addEventListener('visibilitychange', mountLive2D, { once: true })
+                return
             }
+            if (!shouldLoadLive2D() || document.getElementById('live2d-widget')) return
+
+            // 使用配置中的固定尺寸，挂载时无需读取布局或轮询画布大小。
+            document.documentElement.style.setProperty('--live2d-widget-width', options.width + 'px')
+            document.documentElement.style.setProperty('--live2d-widget-height', options.height + 'px')
+            window.L2Dwidget.init({
+                model: { jsonPath: options.model },
+                display: {
+                    position: options.position,
+                    width: options.width,
+                    height: options.height,
+                    hOffset: options.hOffset,
+                    vOffset: options.vOffset
+                },
+                mobile: { show: options.mobile, scale: options.scale },
+                react: {
+                    opacityDefault: options.opacityDefault,
+                    opacityOnHover: options.opacityOnHover
+                }
+            })
+            window.__live2dInitialized = true
+            revealLive2DWidget()
+        }).catch(function reportWidgetError(error) {
+            console.warn('小猫加载失败', error)
+        }).finally(function resumePagePrefetch() {
+            // 主脚本结束后恢复后台队列。用户主动点击或悬停始终可直接请求。
+            __live2dLoading = false
+            warmPjaxLinkCache()
         })
-        window.__live2dInitialized = true
-        revealLive2DWidget()
-    }).catch(function reportWidgetError(error) {
-        console.warn('小猫加载失败', error)
-    }).finally(function resumePagePrefetch() {
-        // 主脚本结束后恢复后台队列。用户主动点击或悬停始终可直接请求。
-        __live2dLoading = false
-        warmPjaxLinkCache()
-    })
+    }
+
+    if (getNetworkTier() === 'slow') {
+        scheduleIdle(startLoading, 3000, 1500)
+        return
+    }
+    startLoading()
 }
 
 /**
@@ -940,7 +975,175 @@ function ensureMediumZoom() {
 }
 
 /**
- * 使用全局事件委托实现正文图片点击放大：悬停时按需预热，点击时加载并立即展开
+ * 为图片地址附加或更新 retry 查询参数，防止浏览器复用失败响应缓存
+ * @param {string} rawUrl 原始图片地址
+ * @param {number} attempt 第几次重试
+ * @returns {string} 带重试参数的地址
+ */
+function appendRetryQuery(rawUrl, attempt) {
+    if (!rawUrl) return ''
+    try {
+        var parsed = new URL(rawUrl, window.location.origin)
+        parsed.searchParams.set('retry', String(attempt))
+        return parsed.origin === window.location.origin
+            ? parsed.pathname + parsed.search + parsed.hash
+            : parsed.href
+    } catch (err) {
+        var clean = rawUrl.replace(/([?&])retry=\d+(&?)/, function(_, sep, tail) {
+            return tail ? sep : ''
+        }).replace(/[?&]$/, '')
+        return clean + (clean.indexOf('?') === -1 ? '?retry=' : '&retry=') + attempt
+    }
+}
+
+/**
+ * 重新发起单张正文图片的加载请求，弱网重试时优先降档到 760w 小尺寸源提高成功率
+ * @param {HTMLImageElement} img 失败的图片节点
+ * @param {boolean} preferLowSrc 是否强制使用小尺寸 WebP 源
+ */
+function retryPostImage(img, preferLowSrc) {
+    if (!img || !img.isConnected) return
+    var attempt = parseInt(img.dataset.retrySeq || '0', 10) + 1
+    img.dataset.retrySeq = String(attempt)
+    img.classList.remove('is-img-error')
+    if (img.getAttribute('title') === '图片加载失败，点击重试') {
+        img.removeAttribute('title')
+    }
+
+    var picture = img.parentElement && img.parentElement.tagName === 'PICTURE' ? img.parentElement : null
+    if (picture) {
+        var source = picture.querySelector('source[type="image/webp"]')
+        if (source) {
+            var targetSrc = (preferLowSrc && source.getAttribute('data-low-src')) ||
+                source.getAttribute('data-low-src') ||
+                (source.getAttribute('srcset') || '').split(',')[0].trim().split(/\s+/)[0]
+            if (targetSrc) {
+                source.removeAttribute('sizes')
+                source.setAttribute('srcset', appendRetryQuery(targetSrc, attempt))
+            }
+        }
+    }
+
+    var fallbackSrc = img.getAttribute('data-orig-src') || img.getAttribute('src') || ''
+    if (fallbackSrc) {
+        if (!img.getAttribute('data-orig-src')) {
+            img.setAttribute('data-orig-src', fallbackSrc)
+        }
+        img.setAttribute('src', appendRetryQuery(fallbackSrc, attempt))
+    }
+}
+
+/**
+ * 适配当前页面的正文图片：已加载图片去占位底色；弱网下锁定 760w 小档并暂停放大自动拉原图
+ */
+function preparePostImages() {
+    var images = document.querySelectorAll('#swup .post-content img')
+    if (!images || !images.length) return
+
+    var tier = getNetworkTier()
+    var isConstrained = tier === 'slow' || tier === 'poor'
+
+    for (var i = 0; i < images.length; i += 1) {
+        var img = images[i]
+        if (img.complete && img.naturalWidth > 0) {
+            img.classList.add('is-img-loaded')
+        } else if (img.complete && img.naturalWidth === 0 && img.getAttribute('src') &&
+            tier !== 'offline' && !img.dataset.retryCount) {
+            // 兼容脚本尚未执行前就已因弱网加载失败的图片，立刻触发一次降档重试
+            img.dataset.retryCount = '1'
+            retryPostImage(img, true)
+        }
+
+        var picture = img.parentElement && img.parentElement.tagName === 'PICTURE' ? img.parentElement : null
+        var source = picture ? picture.querySelector('source[data-low-src]') : null
+
+        if (isConstrained) {
+            // 弱网下高分屏手机也强制使用 760w 小图，避免并发拉取大图超时
+            if (source && !source.getAttribute('data-full-srcset')) {
+                source.setAttribute('data-full-srcset', source.getAttribute('srcset') || '')
+                source.setAttribute('srcset', source.getAttribute('data-low-src'))
+                source.removeAttribute('sizes')
+            }
+            // medium-zoom 在存在 data-zoom-src 时会等待原图完成才播放动画，弱网下先移除确保秒开
+            if (img.hasAttribute('data-zoom-src')) {
+                img.setAttribute('data-zoom-hd', img.getAttribute('data-zoom-src'))
+                img.removeAttribute('data-zoom-src')
+            }
+        } else {
+            if (source && source.getAttribute('data-full-srcset')) {
+                source.setAttribute('srcset', source.getAttribute('data-full-srcset'))
+                source.setAttribute('sizes', '(max-width: 820px) 90vw, 720px')
+                source.removeAttribute('data-full-srcset')
+            }
+            if (img.hasAttribute('data-zoom-hd') && !img.hasAttribute('data-zoom-src')) {
+                img.setAttribute('data-zoom-src', img.getAttribute('data-zoom-hd'))
+            }
+        }
+    }
+}
+
+/**
+ * 全局捕获正文图片的加载成功与弱网失败事件：自动错峰退避重试最多 2 次，并在重连后恢复失败图片
+ */
+function initImageRecovery() {
+    if (__imageRecoveryBound) return
+
+    // 图片 load/error 不冒泡，在捕获阶段单点监听兼容 PJAX 且零节点泄漏
+    document.addEventListener('load', function onPostImageLoad(event) {
+        var target = event.target
+        if (!target || target.tagName !== 'IMG') return
+        if (!target.closest || !target.closest('.post-content')) return
+        target.classList.add('is-img-loaded')
+        target.classList.remove('is-img-error')
+        delete target.dataset.retryCount
+        if (target.getAttribute('title') === '图片加载失败，点击重试') {
+            target.removeAttribute('title')
+        }
+    }, true)
+
+    document.addEventListener('error', function onPostImageError(event) {
+        var target = event.target
+        if (!target || target.tagName !== 'IMG') return
+        if (!target.closest || !target.closest('.post-content')) return
+
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            target.classList.add('is-img-error')
+            target.setAttribute('title', '图片加载失败，点击重试')
+            return
+        }
+
+        var count = parseInt(target.dataset.retryCount || '0', 10)
+        if (count < __imageRetryMax) {
+            target.dataset.retryCount = String(count + 1)
+            // 错峰退避并叠加随机抖动，避免多张失败图片同时重试再次挤爆弱网
+            var baseDelay = __imageRetryDelays[count] || 3500
+            var delay = baseDelay + Math.round(Math.random() * 500)
+            window.setTimeout(function scheduledImageRetry() {
+                if (!target.isConnected) return
+                if (target.complete && target.naturalWidth > 0) return
+                retryPostImage(target, true)
+            }, delay)
+            return
+        }
+
+        target.classList.add('is-img-error')
+        target.setAttribute('title', '图片加载失败，点击重试')
+    }, true)
+
+    // 离线恢复在线时，自动重拉当前页所有加载失败的图片
+    window.addEventListener('online', function recoverFailedImages() {
+        var failed = document.querySelectorAll('#swup .post-content img.is-img-error')
+        for (var i = 0; i < failed.length; i += 1) {
+            failed[i].dataset.retryCount = '0'
+            retryPostImage(failed[i], true)
+        }
+    })
+
+    __imageRecoveryBound = true
+}
+
+/**
+ * 使用全局事件委托实现正文图片点击放大：断图点击优先重试，正常图悬停预热并点击展开
  */
 function initImagePreviewDelegate() {
     if (__imagePreviewBound) return
@@ -951,7 +1154,9 @@ function initImagePreviewDelegate() {
         var target = event.target
         if (!target || target.tagName !== 'IMG') return
         if (!target.closest || !target.closest('.post-content')) return
+        if (target.classList.contains('is-img-error')) return
         if (window.__mediumZoomInstance || __mediumZoomPromise) return
+        if (getNetworkTier() === 'poor' || getNetworkTier() === 'offline') return
         ensureMediumZoom()
     }, true)
 
@@ -960,6 +1165,17 @@ function initImagePreviewDelegate() {
         if (!target || target.tagName !== 'IMG') return
         if (!target.closest || !target.closest('.post-content')) return
         if (target.closest('a')) return
+
+        // 弱网加载失败的图片：点击时直接触发单张重试，不弹出放大层
+        if (target.classList.contains('is-img-error')) {
+            event.preventDefault()
+            target.dataset.retryCount = '0'
+            retryPostImage(target, true)
+            return
+        }
+
+        // 未加载完成的图片不触发放大层，避免 medium-zoom 在 currentSrc 为空时误下载原 PNG
+        if (!target.complete || target.naturalWidth === 0) return
         if (target.classList.contains('medium-zoom-image')) return
 
         event.preventDefault()
@@ -1065,17 +1281,17 @@ function initPageFeatures() {
     updateNavActiveState()
     if (window.initGiscus) window.initGiscus()
     initHeadingAnchors()
+    preparePostImages()
     syncPostToc()
     initVercountVisibility()
     initVercount()
     if (__pjaxBound) schedulePagePrefetch()
 }
 
-/** 后台最多同时下载两个页面，实际点击仍直接使用导航请求。 */
+/** 后台最多同时下载两个页面（慢网串行 1 个），实际点击仍直接使用导航请求。 */
 function warmPjaxLinkCache() {
     if (__live2dLoading) return
-    // 3G 下串行准备，避免多个预取与正在显示的图片争用带宽。
-    var limit = navigator.connection && navigator.connection.effectiveType === '3g' ? 1 : 2
+    var limit = getNetworkTier() === 'slow' ? 1 : 2
     while (__pjaxWarmActive < limit && __pjaxWarmQueue.length && shouldPrefetchPjax()) {
         var url = __pjaxWarmQueue.shift()
         var request = prefetchPjaxUrl(url, 'low')
@@ -1105,21 +1321,23 @@ function queuePageLinks(selector, limit) {
     }
 }
 
-/** 每次切页或可见性变化都丢弃旧任务，首帧显示后再安排当前页面的请求。 */
+/** 每次切页或可见性变化都丢弃旧任务，首帧显示后再按网络档位安排当前页预取。 */
 function schedulePagePrefetch() {
     if (__pjaxWarmCancel) __pjaxWarmCancel()
     var queue = []
     __pjaxWarmQueue = queue
     if (!shouldPrefetchPjax()) return
 
-    // 顶栏和未内联的标签优先，普通文章只在空闲期获取前两篇的 HTML。
+    // 慢网下仅串行准备顶栏与未内联标签，不再自动后台拉取文章以免和当前图片抢带宽。
     runAfterFirstPaint(function prepareLinks() {
         if (queue !== __pjaxWarmQueue || !shouldPrefetchPjax()) return
         queuePageLinks('.site-header .nav-list-link', 4)
         queuePageLinks('#swup .post-tag', 2)
         warmPjaxLinkCache()
+        if (getNetworkTier() !== 'fast') return
         __pjaxWarmCancel = scheduleIdle(function prepareArticles() {
             __pjaxWarmCancel = null
+            if (getNetworkTier() !== 'fast') return
             queuePageLinks('#swup .post-title-link', 2)
             warmPjaxLinkCache()
         }, 1500, 200)
@@ -1225,7 +1443,8 @@ function navigateWithPjax(url, options) {
     }
 
     setPjaxLoading(true)
-    __pjaxNavigationTimer = window.setTimeout(openNormally, __pjaxNavigationTimeoutMs)
+    var timeoutMs = getNetworkTier() === 'fast' ? __pjaxNavigationTimeoutMs : __pjaxSlowTimeoutMs
+    __pjaxNavigationTimer = window.setTimeout(openNormally, timeoutMs)
     return requestPjaxHtml(nextUrl, 'high').then(function showPage(snapshot) {
         return applyPjaxNavigation(nextUrl, snapshot, navigationId, options)
     }).catch(openNormally).finally(function finishNavigation() {
@@ -1291,12 +1510,34 @@ function initPjaxNavigation() {
 }
 
 /**
+ * 在页面 load 完成后空闲期注册 Service Worker，实现弱网/离线秒开且不阻塞首屏渲染
+ */
+function initServiceWorker() {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return
+    var isSecure = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1'
+    if (!isSecure) return
+
+    var register = function() {
+        scheduleIdle(function registerSwInIdle() {
+            navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(function() {})
+        }, 3000, 1000)
+    }
+
+    if (document.readyState === 'complete') {
+        register()
+        return
+    }
+    window.addEventListener('load', register, { once: true })
+}
+
+/**
  * 全站入口初始化：只执行一次的全局委托与当前页交互初始化
  */
 function initPage() {
     initBackToTop()
     initLogoScrollTop()
     initWxQrcodePopover()
+    initImageRecovery()
     initImagePreviewDelegate()
     // 缩窄窗口时解绑目录，恢复桌面宽度后再按需启动小猫。
     __compactViewport.addEventListener('change', function syncDesktopFeatures() {
@@ -1307,6 +1548,7 @@ function initPage() {
     // 正文先显示，小猫和自动预取错峰启动，页面交互不等待任何后台下载。
     if (!__compactViewport.matches) runAfterFirstPaint(initLive2D)
     initPageFeatures()
+    initServiceWorker()
 }
 
 if (document.readyState === 'loading') {

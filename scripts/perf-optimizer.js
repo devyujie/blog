@@ -1,16 +1,12 @@
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const esbuild = require('esbuild');
 
 // 本地图片尺寸读取缓存：key 为绝对路径，value 为 { mtimeMs, size, dims }
 const imageDimCache = new Map();
-
-// 判定 `/` 之后是否开启正则表达式字面量的前置关键词集合
-const REGEX_PREFIX_KEYWORDS = new Set([
-  'return', 'case', 'throw', 'typeof', 'void', 'delete',
-  'in', 'instanceof', 'of', 'new', 'yield', 'await', 'else', 'do'
-]);
 
 // HTML 压缩时需要原样保留内部空白的敏感标签正则
 const HTML_PROTECTED_BLOCK_RE = /<pre\b[^>]*>[\s\S]*?<\/pre>|<code\b[^>]*>[\s\S]*?<\/code>|<textarea\b[^>]*>[\s\S]*?<\/textarea>|<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>/gi;
@@ -410,174 +406,6 @@ function compactHtmlFragment(fragment) {
     .replace(/[ \t]{2,}/g, ' ');
 }
 
-/**
- * 判断在当前词法上下文中 `/` 是否启动正则表达式字面量
- * @param {string} prevChar 前一个非空白有效字符
- * @param {string} prevWord 前一个完整标识符
- * @returns {boolean} true 表示正则字面量起点，false 表示除号
- */
-function canStartRegex(prevChar, prevWord) {
-  if (!prevChar) return true;
-  if (REGEX_PREFIX_KEYWORDS.has(prevWord)) return true;
-  return '(,=:[!&|?{};\n+-*%^~<>'.includes(prevChar);
-}
-
-/**
- * 词法级安全压缩 JS：剥离注释、行首尾缩进与空行，保留语句换行与字符串内部原貌
- * @param {string} source 原始 JS 源码
- * @returns {string} 压缩后的 JS 代码
- */
-function minifyJsPreserveLines(source) {
-  if (!source) return '';
-
-  const len = source.length;
-  let i = 0;
-  let out = '';
-  let prevChar = '';
-  let prevWord = '';
-  let currentWord = '';
-  let atLineStart = true;
-
-  const flushWord = () => {
-    if (currentWord) {
-      prevWord = currentWord;
-      currentWord = '';
-    }
-  };
-
-  // 输出换行前裁剪行尾悬空空白，并折叠连续空行
-  const emitNewline = () => {
-    let end = out.length;
-    while (end > 0 && (out[end - 1] === ' ' || out[end - 1] === '\t')) {
-      end -= 1;
-    }
-    if (end !== out.length) {
-      out = out.slice(0, end);
-    }
-    if (out.length > 0 && out[out.length - 1] !== '\n') {
-      out += '\n';
-    }
-    prevChar = '\n';
-    atLineStart = true;
-  };
-
-  while (i < len) {
-    const ch = source[i];
-    const next = i + 1 < len ? source[i + 1] : '';
-
-    // 1. 字符串与模板字符串：内部所有字符与换行原样保留
-    if (ch === '\'' || ch === '"' || ch === '`') {
-      flushWord();
-      atLineStart = false;
-      const quote = ch;
-      out += ch;
-      i += 1;
-      while (i < len) {
-        const c = source[i];
-        out += c;
-        if (c === '\\' && i + 1 < len) {
-          out += source[i + 1];
-          i += 2;
-          continue;
-        }
-        i += 1;
-        if (c === quote) break;
-      }
-      prevChar = quote;
-      prevWord = '';
-      continue;
-    }
-
-    // 2. 单行注释 // ...
-    if (ch === '/' && next === '/') {
-      flushWord();
-      i += 2;
-      while (i < len && source[i] !== '\n') i += 1;
-      continue;
-    }
-
-    // 3. 多行注释 /* ... */
-    if (ch === '/' && next === '*') {
-      flushWord();
-      const end = source.indexOf('*/', i + 2);
-      const commentBody = end === -1 ? source.slice(i + 2) : source.slice(i + 2, end);
-      i = end === -1 ? len : end + 2;
-      // 跨行多行注释转成换行，单行多行注释在非行首时补单空格防 token 粘连
-      if (commentBody.includes('\n')) {
-        emitNewline();
-      } else if (!atLineStart && out.length > 0 && out[out.length - 1] !== ' ') {
-        out += ' ';
-      }
-      continue;
-    }
-
-    // 4. 正则表达式字面量 /pattern/flags
-    if (ch === '/' && canStartRegex(prevChar, prevWord)) {
-      flushWord();
-      atLineStart = false;
-      out += '/';
-      i += 1;
-      let inCharClass = false;
-      while (i < len) {
-        const c = source[i];
-        out += c;
-        if (c === '\\' && i + 1 < len) {
-          out += source[i + 1];
-          i += 2;
-          continue;
-        }
-        if (c === '[') inCharClass = true;
-        else if (c === ']') inCharClass = false;
-        i += 1;
-        if (c === '/' && !inCharClass) break;
-      }
-      while (i < len && /[a-z]/i.test(source[i])) {
-        out += source[i];
-        i += 1;
-      }
-      prevChar = '/';
-      prevWord = '';
-      continue;
-    }
-
-    // 5. 换行与空白处理
-    if (ch === '\r') {
-      i += 1;
-      continue;
-    }
-
-    if (ch === '\n') {
-      flushWord();
-      emitNewline();
-      i += 1;
-      continue;
-    }
-
-    if (ch === ' ' || ch === '\t') {
-      flushWord();
-      if (!atLineStart && out.length > 0 && out[out.length - 1] !== ' ') {
-        out += ' ';
-      }
-      i += 1;
-      continue;
-    }
-
-    if (/[A-Za-z0-9_$]/.test(ch)) {
-      currentWord += ch;
-    } else {
-      flushWord();
-      prevWord = '';
-    }
-
-    atLineStart = false;
-    prevChar = ch;
-    out += ch;
-    i += 1;
-  }
-
-  return out.trim();
-}
-
 // 构建期增强文章与页面 HTML：静态锚点、TOC 提取、图片尺寸与加载优先级
 hexo.extend.filter.register('after_post_render', function enhancePostHtml(data) {
   if (!data) return data;
@@ -604,7 +432,40 @@ hexo.extend.filter.register('after_render:html', function compressRenderedHtml(h
   return minifyHtml(html);
 });
 
-// 构建期压缩主题自研 JS 路由输出，保持源码清晰可读的同时大幅减小线上体积
+/**
+ * 使用 esbuild 深度压缩站内 JS（保留顶层全局标识符，仅压缩内部局部变量与空白）
+ * @param {string} source 原始 JS 源码
+ * @returns {string} 深度压缩后的 JS 代码
+ */
+function minifyThemeJs(source) {
+  if (!source) return '';
+  const result = esbuild.transformSync(source, {
+    loader: 'js',
+    minify: true,
+    target: 'es2018',
+    charset: 'utf8'
+  });
+  return result.code.trim();
+}
+
+/**
+ * 基于主题核心资产计算 Service Worker 缓存版本号，代码更新时自动触发 SW 缓存升级
+ * @param {string} themeSourceDir 主题 source 绝对路径
+ * @returns {string} 10 位版本哈希
+ */
+function computeSwVersion(themeSourceDir) {
+  const hash = crypto.createHash('sha1');
+  const tracked = ['sw.js', 'js/theme.js', 'css/theme.css', 'css/post.css'];
+  for (let i = 0; i < tracked.length; i += 1) {
+    const filePath = path.join(themeSourceDir, tracked[i]);
+    if (fs.existsSync(filePath)) {
+      hash.update(fs.readFileSync(filePath));
+    }
+  }
+  return hash.digest('hex').slice(0, 10);
+}
+
+// 构建期使用 esbuild 深度压缩站内 JS 及 Service Worker，保持源码可读的同时最小化线上体积
 hexo.extend.filter.register('after_generate', function compressThemeJs() {
   const themeSourceDir = hexo.theme.source_dir || path.join(hexo.theme.base_dir || hexo.theme_dir, 'source');
   // 评论未启用时不发布可选模块，目录脚本只在有目录的页面按需使用。
@@ -616,7 +477,15 @@ hexo.extend.filter.register('after_generate', function compressThemeJs() {
   }
   for (const file of files) {
     const source = fs.readFileSync(path.join(themeSourceDir, file), 'utf8');
-    hexo.route.set(file, minifyJsPreserveLines(source));
+    hexo.route.set(file, minifyThemeJs(source));
+  }
+
+  // 注入动态版本号并压缩 Service Worker
+  const swPath = path.join(themeSourceDir, 'sw.js');
+  if (fs.existsSync(swPath)) {
+    const swVersion = computeSwVersion(themeSourceDir);
+    const swRaw = fs.readFileSync(swPath, 'utf8').replace(/__SW_VERSION__/g, swVersion);
+    hexo.route.set('sw.js', minifyThemeJs(swRaw));
   }
 });
 

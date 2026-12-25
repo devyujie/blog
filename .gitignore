@@ -2,6 +2,7 @@
 Thumbs.db
 .idea
 db.json
+.cache/
 *.log
 node_modules/
 public/

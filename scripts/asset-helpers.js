@@ -10,6 +10,10 @@ const inlineStyleCache = new Map();
 const inlineSvgCache = new Map();
 let preparedModel = null;
 const webpAssets = new Map();
+// 本地 WebP 衍生图磁盘缓存目录与版本标识（规则变化时递增版本号自动失效旧缓存）
+const WEBP_CACHE_DIR = path.join(hexo.base_dir, '.cache', 'webp');
+const WEBP_CACHE_VERSION = 2;
+const WEBP_CONCURRENCY = 3;
 // 上限按最终写入单页的 UTF-8 字节累计，包含模板标签，不依赖网络压缩率。
 const TAG_PAGE_BUDGET = 3 * 1024;
 const tagPages = new Map();
@@ -119,7 +123,7 @@ function escapeAttrValue(value) {
 }
 
 /**
- * 清理 SVG 源码中的 XML 声明、DOCTYPE、注释及冗余空白，并按需覆写根标签属性
+ * 清理 SVG 源码中的 XML 声明、DOCTYPE、注释、编辑器冗余属性与过长小数坐标，并覆写根标签属性
  * @param {string} rawSvg 原始 SVG 文本
  * @param {Record<string, string|number>} attrs 需要覆写或附加到 <svg> 的属性表
  * @returns {string} 精简后的内联 SVG 片段
@@ -130,6 +134,13 @@ function cleanAndPatchSvg(rawSvg, attrs) {
     .replace(/<\?xml[\s\S]*?\?>/gi, '')
     .replace(/<!DOCTYPE[\s\S]*?>/gi, '')
     .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\s(?:t|p-id|version|xmlns:xlink|enable-background|xml:space)="[^"]*"/gi, '')
+    .replace(/\sid="Layer_\d+"/gi, '')
+    .replace(/\bd="([^"]+)"/g, function simplifyPath(match, dVal) {
+      // 将 2 位以上小数温和收敛至 1 位小数，在不损失图标清晰度的前提下显著压缩路径体积
+      const compact = dVal.replace(/(\d+\.\d)\d+/g, '$1').replace(/\s+/g, ' ').trim();
+      return 'd="' + compact + '"';
+    })
     .replace(/\r?\n\s*/g, ' ')
     .replace(/>\s+</g, '><')
     .replace(/\s{2,}/g, ' ')
@@ -206,16 +217,24 @@ hexo.extend.helper.register('inline_styles', function inlineStyles() {
   return INLINE_STYLE_FILES.map(readCompressedStyle).join('');
 });
 
-// 根据正文或首页实际展示的摘要决定是否需要高亮，统一跟随页面快照切换。
+// 按页面类型精准按需内联页面独有样式，统一跟随页面快照切换。
 hexo.extend.helper.register('inline_page_styles', function inlinePageStyles() {
   const page = this.page;
   const files = [];
   const codeBlock = /<pre\b|<figure\b[^>]*\bhighlight\b/i;
-  const hasCode = this.is_home()
-    ? page.posts.toArray().some(function excerptHasCode(post) {
+  const isHome = this.is_home();
+  const homePosts = isHome ? page.posts.toArray() : [];
+  const hasHomeExcerpt = isHome && homePosts.some(function hasExcerpt(post) {
+    return post.excerpt && post.excerpt.trim().length > 0;
+  });
+  const hasCode = isHome
+    ? homePosts.some(function excerptHasCode(post) {
         return codeBlock.test(post.excerpt);
       })
     : codeBlock.test(page.content);
+  if (this.is_post() || page.layout === 'page' || hasHomeExcerpt) {
+    files.push('css/post.css');
+  }
   if (hasCode) files.push('css/highlight.css');
   if (this.is_post() && page.toc !== false && /<h[2-4]\b/i.test(page.content)) {
     files.push('css/post-toc.css');
@@ -249,14 +268,20 @@ hexo.extend.helper.register('inline_svg', function inlineSvg(assetPath, attrs) {
 });
 
 // 派生文件名跟随文件内容变化，原始 PNG 和旧模型清单继续保留原路径。
-function versionedPath(file, suffix, data) {
+function versionedPath(file, suffix, data, tag) {
   const version = crypto.createHash('sha256').update(data).digest('hex').slice(0, 12);
-  return file.slice(0, -suffix.length) + '.' + version;
+  const label = tag ? '.' + tag : '';
+  return file.slice(0, -suffix.length) + label + '.' + version;
 }
 
-// 只处理静态 8 位 PNG。方向 1 是正常朝向，需旋转、带颜色配置或动画的图片沿用原件。
-async function encodeWebp(file, size) {
-  const image = sharp(file);
+/**
+ * 编码单份无损 WebP（用于 Live2D 贴图，单次读入 Buffer 严格保持原始分辨率与像素无损）
+ * @param {Buffer} inputBuf 源 PNG 字节缓冲
+ * @param {number} size 源文件字节数
+ * @returns {Promise<Buffer|null>} 更小的 WebP 字节或 null
+ */
+async function encodeLosslessWebp(inputBuf, size) {
+  const image = sharp(inputBuf);
   const meta = await image.metadata();
   if (meta.depth !== 'uchar' || meta.hasProfile || meta.orientation > 1 || meta.pages > 1) return null;
   const bytes = await image.webp({ lossless: true, exact: true, effort: 5 }).toBuffer();
@@ -264,7 +289,189 @@ async function encodeWebp(file, size) {
   return bytes;
 }
 
-// 在标签页和其他模板渲染之前准备派生资源，串行编码控制大图的内存峰值。
+/**
+ * 为文章正文 PNG 编码响应式多档 WebP（760w / 1440w / 原尺寸无损），
+ * 单次读取文件缓冲复用内存解码，大幅缩短构建耗时。
+ * @param {Buffer} inputBuf 源 PNG 字节缓冲
+ * @param {string} routeFile 相对 source 目录的路由路径
+ * @param {number} size 源文件字节数
+ * @returns {Promise<Object|null>} 多档资源描述或 null
+ */
+async function encodeArticleWebpVariants(inputBuf, routeFile, size) {
+  const baseImage = sharp(inputBuf);
+  const meta = await baseImage.metadata();
+  if (!meta.width || meta.depth !== 'uchar' || meta.hasProfile || meta.orientation > 1 || meta.pages > 1) {
+    return null;
+  }
+
+  const routeMap = new Map();
+  const registerRoute = function registerDerivedRoute(bytes, tag) {
+    const url = versionedPath(routeFile, '.png', bytes, tag) + '.webp';
+    if (!routeMap.has(url)) routeMap.set(url, bytes);
+    return url;
+  };
+
+  // 原尺寸无损 WebP：作为点击放大高清源与体积基准
+  const losslessBuf = await baseImage.clone().webp({ lossless: true, exact: true, effort: 5 }).toBuffer();
+  const hasLossless = losslessBuf.length < size;
+  const losslessUrl = hasLossless ? registerRoute(losslessBuf, '') : null;
+
+  const variants = [];
+  const baseLimit = hasLossless ? losslessBuf.length : size;
+
+  if (meta.width <= 760) {
+    // 宽度本身已适配正文：直接取无损与高质量有损中的更小版本
+    const q85Buf = await baseImage.clone().webp({ quality: 85, smartSubsample: true, effort: 4 }).toBuffer();
+    if (q85Buf.length < baseLimit) {
+      variants.push({ width: meta.width, url: registerRoute(q85Buf, meta.width + 'w'), bytes: q85Buf.length });
+    } else if (losslessUrl) {
+      variants.push({ width: meta.width, url: losslessUrl, bytes: losslessBuf.length });
+    }
+  } else {
+    // 并行编码桌面大档与 760w 小档，复用同一内存输入
+    const highWidth = Math.min(meta.width, 1440);
+    const highPipeline = meta.width > 1440
+      ? baseImage.clone().resize({ width: 1440, withoutEnlargement: true })
+      : baseImage.clone();
+    const lowPipeline = baseImage.clone().resize({ width: 760, withoutEnlargement: true });
+
+    const [highBuf, lowBuf] = await Promise.all([
+      highPipeline.webp({ quality: 85, smartSubsample: true, effort: 4 }).toBuffer(),
+      lowPipeline.webp({ quality: 82, smartSubsample: true, effort: 4 }).toBuffer()
+    ]);
+
+    let highVariant = null;
+    if (highBuf.length < baseLimit) {
+      highVariant = { width: highWidth, url: registerRoute(highBuf, highWidth + 'w'), bytes: highBuf.length };
+    } else if (losslessUrl) {
+      highVariant = { width: meta.width, url: losslessUrl, bytes: losslessBuf.length };
+    }
+
+    const lowLimit = highVariant ? highVariant.bytes : baseLimit;
+    if (lowBuf.length < lowLimit) {
+      variants.push({ width: 760, url: registerRoute(lowBuf, '760w'), bytes: lowBuf.length });
+    }
+
+    if (highVariant) variants.push(highVariant);
+  }
+
+  if (!variants.length) return null;
+
+  const largestVariant = variants[variants.length - 1];
+  const zoomUrl = losslessUrl && (losslessUrl !== largestVariant.url) ? losslessUrl : null;
+
+  const usedUrls = new Set(variants.map(function getUrl(item) { return item.url; }));
+  if (zoomUrl) usedUrls.add(zoomUrl);
+  const routes = [];
+  for (const [url, bytes] of routeMap.entries()) {
+    if (usedUrls.has(url)) routes.push({ url, bytes });
+  }
+
+  return {
+    routes,
+    variants,
+    lowUrl: variants[0].url,
+    zoomUrl,
+    url: largestVariant.url
+  };
+}
+
+/**
+ * 计算单张源图在本地磁盘缓存中的元数据文件路径
+ * @param {string} routeFile 相对 source 目录的路径
+ * @param {string} signature 文件尺寸与修改时间签名
+ * @returns {string} 缓存元数据 JSON 绝对路径
+ */
+function getWebpDiskCacheMetaPath(routeFile, signature) {
+  const key = crypto.createHash('sha1').update(`${WEBP_CACHE_VERSION}|${routeFile}|${signature}`).digest('hex');
+  return path.join(WEBP_CACHE_DIR, `${key}.json`);
+}
+
+/**
+ * 尝试从本地磁盘缓存恢复已编码的 WebP 衍生资源，避免重启预览和重复构建重新编码
+ * @param {string} routeFile 相对 source 目录的路径
+ * @param {string} signature 文件签名
+ * @returns {Object|null} 命中的缓存资源或 null
+ */
+function readWebpDiskCache(routeFile, signature) {
+  try {
+    const metaFile = getWebpDiskCacheMetaPath(routeFile, signature);
+    if (!fs.existsSync(metaFile)) return null;
+    const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+    if (!meta || meta.signature !== signature || !Array.isArray(meta.routeFiles)) return null;
+
+    const routes = [];
+    for (let i = 0; i < meta.routeFiles.length; i += 1) {
+      const item = meta.routeFiles[i];
+      const binFile = path.join(WEBP_CACHE_DIR, item.cacheName);
+      if (!fs.existsSync(binFile)) return null;
+      routes.push({ url: item.url, bytes: fs.readFileSync(binFile) });
+    }
+
+    return {
+      signature,
+      url: meta.url || null,
+      variants: meta.variants || null,
+      lowUrl: meta.lowUrl || null,
+      zoomUrl: meta.zoomUrl || null,
+      routes
+    };
+  } catch (error) {
+    return null;
+  }
+}
+
+/**
+ * 将编码完成的 WebP 衍生资源持久化到本地 .cache/webp/ 目录
+ * @param {string} routeFile 相对 source 目录的路径
+ * @param {string} signature 文件签名
+ * @param {Object} asset 编码结果对象
+ */
+function writeWebpDiskCache(routeFile, signature, asset) {
+  try {
+    fs.mkdirSync(WEBP_CACHE_DIR, { recursive: true });
+    const routeFiles = [];
+    const routes = Array.isArray(asset.routes) ? asset.routes : [];
+    for (let i = 0; i < routes.length; i += 1) {
+      const cacheName = crypto.createHash('sha1').update(routes[i].url).digest('hex') + '.webp';
+      fs.writeFileSync(path.join(WEBP_CACHE_DIR, cacheName), routes[i].bytes);
+      routeFiles.push({ url: routes[i].url, cacheName });
+    }
+    const metaFile = getWebpDiskCacheMetaPath(routeFile, signature);
+    fs.writeFileSync(metaFile, JSON.stringify({
+      signature,
+      url: asset.url || null,
+      variants: asset.variants || null,
+      lowUrl: asset.lowUrl || null,
+      zoomUrl: asset.zoomUrl || null,
+      routeFiles
+    }));
+  } catch (error) {
+  }
+}
+
+/**
+ * 以固定并发上限批量执行异步任务，加速冷构建同时控制内存峰值
+ * @param {Array<T>} list 任务列表
+ * @param {number} concurrency 最大并发数
+ * @param {(item: T) => Promise<void>} worker 单个处理函数
+ * @template T
+ */
+async function runBoundedPool(list, concurrency, worker) {
+  if (!list.length) return;
+  let index = 0;
+  const count = Math.min(concurrency, list.length);
+  const workers = Array.from({ length: count }, async function runWorker() {
+    while (index < list.length) {
+      const current = list[index];
+      index += 1;
+      await worker(current);
+    }
+  });
+  await Promise.all(workers);
+}
+
+// 在标签页和其他模板渲染之前准备派生资源，结合磁盘缓存与有界并发大幅提速构建。
 hexo.extend.filter.register('after_generate', async function prepareWebpAssets() {
   const files = hexo.route.list().filter(function isLocalPng(file) {
     return /^(?:images|live2d)\/.+\.png$/i.test(file);
@@ -273,26 +480,43 @@ hexo.extend.filter.register('after_generate', async function prepareWebpAssets()
   for (const key of webpAssets.keys()) {
     if (!current.has(key)) webpAssets.delete(key);
   }
-  for (const file of files) {
+
+  await runBoundedPool(files, WEBP_CONCURRENCY, async function processPngFile(file) {
     const source = path.join(hexo.source_dir, file);
-    if (!fs.existsSync(source)) continue;
+    if (!fs.existsSync(source)) return;
     const stat = fs.statSync(source);
     const signature = stat.size + ':' + stat.mtimeMs;
     let asset = webpAssets.get(file);
+
     if (!asset || asset.signature !== signature) {
-      const bytes = await encodeWebp(source, stat.size);
-      const url = bytes && versionedPath(file, '.png', bytes) + '.webp';
-      asset = { signature, bytes, url };
+      asset = readWebpDiskCache(file, signature);
+      if (!asset) {
+        const inputBuf = fs.readFileSync(source);
+        if (file.startsWith('live2d/')) {
+          const bytes = await encodeLosslessWebp(inputBuf, stat.size);
+          const url = bytes ? versionedPath(file, '.png', bytes, '') + '.webp' : null;
+          asset = { signature, url, routes: url ? [{ url, bytes }] : [] };
+        } else {
+          const result = await encodeArticleWebpVariants(inputBuf, file, stat.size);
+          asset = result ? Object.assign({ signature }, result) : { signature, url: null, routes: [] };
+        }
+        writeWebpDiskCache(file, signature, asset);
+      }
       webpAssets.set(file, asset);
     }
-    if (asset.url) hexo.route.set(asset.url, asset.bytes);
-  }
+
+    if (asset.routes && asset.routes.length) {
+      for (let i = 0; i < asset.routes.length; i += 1) {
+        hexo.route.set(asset.routes[i].url, asset.routes[i].bytes);
+      }
+    }
+  });
 
   // 静态生成器会先枚举路由，必须在渲染任何页面前注册模型清单。
   preparedModel = prepareModel(hexo.theme.config.live2d);
 }, 3);
 
-// 只替换正文中的本地静态图片，保留原图链接、尺寸和已有的 picture、代码示例。
+// 替换正文中的本地静态 PNG 为响应式 <picture>，保留原图路径与点击放大高清源。
 hexo.extend.helper.register('article_images', function articleImages(html) {
   if (!html) return '';
   const elements = /<(picture|pre|code|script|style)\b[^>]*>[\s\S]*?<\/\1>|<img\b[^>]*>/gi;
@@ -300,13 +524,29 @@ hexo.extend.helper.register('article_images', function articleImages(html) {
   return html.replace(elements, function renderImage(tag, protectedTag) {
     if (protectedTag) return tag;
     // 旧 Hexo 缓存的首图带有自动生成的高优先级，统一交给浏览器根据视口加载。
-    const img = tag.replace(/\sfetchpriority="high"/i, '').replace(/^<img\b(?![^>]*\sloading=)/i, '<img loading="lazy"');
+    let img = tag.replace(/\sfetchpriority="high"/i, '').replace(/^<img\b(?![^>]*\sloading=)/i, '<img loading="lazy"');
     const src = img.match(/\ssrc=["']\/(images\/[^"'?#]+\.png)["']/i);
     if (!src || /\ssrcset=/i.test(img)) return img;
     const asset = webpAssets.get(src[1]);
-    if (!asset || !asset.url) return img;
-    const webp = escapeAttrValue(context.url_for(asset.url));
-    return '<picture><source type="image/webp" srcset="' + webp + '">' + img + '</picture>';
+    if (!asset || !asset.variants || !asset.variants.length) return img;
+
+    const hasMultiVariants = asset.variants.length > 1;
+    const srcset = hasMultiVariants
+      ? asset.variants.map(function formatCandidate(item) {
+          return escapeAttrValue(context.url_for(item.url)) + ' ' + item.width + 'w';
+        }).join(', ')
+      : escapeAttrValue(context.url_for(asset.variants[0].url));
+    const lowSrc = escapeAttrValue(context.url_for(asset.lowUrl));
+
+    // 点击放大时优先拉取原尺寸无损 WebP，平时阅读仅加载适配尺寸
+    if (asset.zoomUrl && !/\sdata-zoom-src=/i.test(img)) {
+      const zoomSrc = escapeAttrValue(context.url_for(asset.zoomUrl));
+      img = img.replace(/(\/?)>$/, ' data-zoom-src="' + zoomSrc + '"$1>');
+    }
+
+    const sizesAttr = hasMultiVariants ? ' sizes="(max-width: 820px) 90vw, 720px"' : '';
+    const lowAttr = hasMultiVariants ? ' data-low-src="' + lowSrc + '"' : '';
+    return '<picture><source type="image/webp" srcset="' + srcset + '"' + sizesAttr + lowAttr + '>' + img + '</picture>';
   });
 });
 
@@ -403,7 +643,7 @@ hexo.extend.helper.register('inline_tag_pages', function inlineTagPages() {
 
 // 让独立样式地址与页面使用相同的压缩内容。
 hexo.extend.filter.register('after_generate', function compressThemeCss() {
-  for (const assetPath of ['css/theme.css', 'css/highlight.css', 'css/post-toc.css', 'css/projects.css']) {
+  for (const assetPath of ['css/theme.css', 'css/post.css', 'css/highlight.css', 'css/post-toc.css', 'css/projects.css']) {
     hexo.route.set(assetPath, readCompressedStyle(assetPath));
   }
 });
