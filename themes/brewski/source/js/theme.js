@@ -44,7 +44,8 @@ var __imagePreviewBound = false
 var __imageRecoveryBound = false
 var __imageRetryMax = 2
 var __imageRetryDelays = [1500, 3500]
-var __mediumZoomPromise = null
+var __imageZoomState = null
+var __imageZoomToken = 0
 
 /**
  * 安排低优先级空闲任务，返回可用于取消该任务的句柄函数
@@ -932,63 +933,313 @@ function initLive2D() {
 }
 
 /**
- * 按需加载并初始化 medium-zoom 单例（首次交互时才下载 9.6KB 脚本）
- * @returns {Promise<Object|null>} medium-zoom 实例 Promise
+ * 等待图片在浏览器中完成解码，设置超时兜底避免异常阻塞
+ * @param {HTMLImageElement} img 需要等待解码的图片元素
+ * @param {number} timeoutMs 最大等待毫秒数
+ * @returns {Promise<void>} 解码就绪或超时后的 Promise
  */
-function ensureMediumZoom() {
-    if (window.__mediumZoomInstance) {
-        return Promise.resolve(window.__mediumZoomInstance)
-    }
-    if (!__themeAssets.mediumZoom) {
-        return Promise.resolve(null)
-    }
-    if (__mediumZoomPromise) {
-        return __mediumZoomPromise
-    }
+function waitForImageDecode(img, timeoutMs) {
+    if (!img) return Promise.resolve()
+    var loadReady = (img.complete && img.naturalWidth > 0)
+        ? Promise.resolve()
+        : new Promise(function(resolve) {
+            var done = function() {
+                img.removeEventListener('load', done)
+                img.removeEventListener('error', done)
+                resolve()
+            }
+            img.addEventListener('load', done, { once: true })
+            img.addEventListener('error', done, { once: true })
+        })
 
-    __mediumZoomPromise = ensureScriptOnce('medium-zoom-script', __themeAssets.mediumZoom).then(function() {
-        if (!window.mediumZoom) return null
-        if (!window.__mediumZoomInstance) {
-            window.__mediumZoomInstance = window.mediumZoom({
-                margin: 24,
-                background: 'rgba(0, 0, 0, 0.9)',
-                scrollOffset: 40
-            })
-            window.__mediumZoomInstance.on('open', function() {
-                document.body.classList.add('zoom-preview-open')
-            })
-            // 动画期间切页时组件暂不接受关闭，打开完成后立即回收；正常网下后台静默升级高清原图
-            window.__mediumZoomInstance.on('opened', function handleZoomOpened(event) {
-                var target = event.target
-                if (!target || !target.isConnected) {
-                    window.__mediumZoomInstance.close()
-                    return
-                }
-                var hdSrc = target.getAttribute('data-hd-src')
-                if (!hdSrc || getNetworkTier() !== 'fast') return
-
-                // 非阻塞后台预载原尺寸无损 WebP，就绪后无缝替换当前居中大图，绝不卡住放大与关闭动画
-                var loader = new Image()
-                loader.onload = function applyHdZoomImage() {
-                    if (!window.__mediumZoomInstance || window.__mediumZoomInstance.getZoomedImage() !== target) return
-                    var openedImg = document.querySelector('img.medium-zoom-image--opened')
-                    if (openedImg && openedImg.src !== loader.src) {
-                        openedImg.src = loader.src
-                    }
-                }
-                loader.src = hdSrc
-            })
-            window.__mediumZoomInstance.on('closed', function() {
-                document.body.classList.remove('zoom-preview-open')
-            })
+    var decodeReady = loadReady.then(function decodeLoadedImage() {
+        if (typeof img.decode === 'function') {
+            return img.decode().catch(function() {})
         }
-        return window.__mediumZoomInstance
-    }).catch(function() {
-        __mediumZoomPromise = null
-        return null
+        return undefined
     })
 
-    return __mediumZoomPromise
+    if (!timeoutMs) return decodeReady
+    return Promise.race([
+        decodeReady,
+        new Promise(function(resolve) { window.setTimeout(resolve, timeoutMs) })
+    ])
+}
+
+/**
+ * 立刻销毁当前图片放大层的节点与事件监听，防止切页后残留旧 DOM 引用
+ * @param {Object|null} state 当前放大状态对象
+ */
+function cleanupImageZoomState(state) {
+    if (!state) return
+    if (state.openTimer) {
+        window.clearTimeout(state.openTimer)
+        state.openTimer = null
+    }
+    if (state.closeTimer) {
+        window.clearTimeout(state.closeTimer)
+        state.closeTimer = null
+    }
+    if (state.onKeydown) document.removeEventListener('keydown', state.onKeydown)
+    if (state.onScroll) window.removeEventListener('scroll', state.onScroll)
+    if (state.onResize) window.removeEventListener('resize', state.onResize)
+
+    // 先恢复原图可见再移除放大层，保证关闭瞬间零闪烁
+    if (state.target) {
+        state.target.classList.remove('img-zoom-source-hidden')
+    }
+    if (state.stage && state.stage.parentNode) {
+        state.stage.parentNode.removeChild(state.stage)
+    }
+    if (state.backdrop && state.backdrop.parentNode) {
+        state.backdrop.parentNode.removeChild(state.backdrop)
+    }
+    document.body.classList.remove('zoom-preview-open')
+    if (__imageZoomState === state) {
+        __imageZoomState = null
+    }
+}
+
+/**
+ * 关闭当前图片放大预览，支持动画平滑收回或切页时即时销毁
+ * @param {boolean} immediate 是否跳过动画立即回收（用于 PJAX 切页）
+ */
+function closeImageZoom(immediate) {
+    var state = __imageZoomState
+    if (!state) {
+        __imageZoomToken += 1
+        return
+    }
+
+    __imageZoomToken += 1
+    if (immediate) {
+        cleanupImageZoomState(state)
+        return
+    }
+    if (state.closing) return
+    state.closing = true
+
+    if (state.openTimer) {
+        window.clearTimeout(state.openTimer)
+        state.openTimer = null
+    }
+
+    var stage = state.stage
+    var backdrop = state.backdrop
+    var target = state.target
+    var openRect = state.openRect
+
+    if (backdrop) {
+        backdrop.classList.remove('is-open')
+        backdrop.style.pointerEvents = 'none'
+    }
+    if (stage) {
+        stage.style.pointerEvents = 'none'
+    }
+
+    // 若原图仍在文档中，动态计算其最新视口位置以精准收回（兼容轻微滚动与悬停缩放还原）
+    if (stage && target && target.isConnected && openRect && openRect.width > 0) {
+        var targetRect = target.getBoundingClientRect()
+        var backDx = (targetRect.left + targetRect.width / 2) - (openRect.left + openRect.width / 2)
+        var backDy = (targetRect.top + targetRect.height / 2) - (openRect.top + openRect.height / 2)
+        var backScale = targetRect.width > 0 ? (targetRect.width / openRect.width) : 1
+        stage.style.transform = 'translate3d(' + backDx + 'px, ' + backDy + 'px, 0) scale(' + backScale + ')'
+    } else if (stage) {
+        stage.style.transform = 'translate3d(0, 0, 0) scale(1)'
+    }
+
+    var finished = false
+    var finishClose = function() {
+        if (finished) return
+        finished = true
+        if (stage) stage.removeEventListener('transitionend', onCloseTransitionEnd)
+        cleanupImageZoomState(state)
+    }
+    var onCloseTransitionEnd = function(event) {
+        if (event.target === stage && event.propertyName === 'transform') {
+            finishClose()
+        }
+    }
+
+    if (stage) {
+        stage.addEventListener('transitionend', onCloseTransitionEnd)
+    }
+    // 兜底定时器确保 reduced-motion 或零位移场景也能稳定完成清理
+    state.closeTimer = window.setTimeout(finishClose, 340)
+}
+
+/**
+ * 在放大层打开完成后，按需后台解码并叠加高清无损 WebP 图层，避免替换 src 引发闪烁
+ * @param {Object} state 当前放大状态对象
+ */
+function upgradeZoomToHdImage(state) {
+    if (!state || state.closing || state.token !== __imageZoomToken) return
+    if (!state.target || !state.target.isConnected || !state.stage) return
+    if (getNetworkTier() !== 'fast') return
+
+    var hdSrc = state.target.getAttribute('data-hd-src')
+    if (!hdSrc) return
+
+    var resolvedHdSrc = ''
+    try {
+        resolvedHdSrc = new URL(hdSrc, window.location.href).href
+    } catch (err) {
+        resolvedHdSrc = hdSrc
+    }
+    if (!resolvedHdSrc || resolvedHdSrc === state.baseSrc) return
+
+    var token = state.token
+    var hdImg = document.createElement('img')
+    hdImg.className = 'img-zoom-hd'
+    hdImg.decoding = 'async'
+    hdImg.alt = ''
+    hdImg.src = resolvedHdSrc
+
+    // 等待下载与 GPU 解码彻底完成后再挂载叠放，底层 baseImg 始终保留不消失
+    waitForImageDecode(hdImg, 0).then(function mountHdLayer() {
+        if (state.closing || state.token !== token || __imageZoomState !== state) return
+        if (!hdImg.complete || hdImg.naturalWidth === 0 || !state.stage.isConnected) return
+        state.stage.appendChild(hdImg)
+        // 强制提交初始 opacity:0 状态，立即平滑淡入高清图层且不依赖后台标签可能暂停的 rAF
+        void hdImg.offsetWidth
+        hdImg.classList.add('is-ready')
+    })
+}
+
+/**
+ * 原生零闪烁图片放大预览：解码就绪后再隐藏原图，结合真实原图尺寸计算居中缩放并支持无感叠放高清图
+ * @param {HTMLImageElement} target 被点击的正文图片节点
+ */
+function openImageZoom(target) {
+    if (!target || !target.isConnected) return
+    if (__imageZoomState) {
+        closeImageZoom(false)
+        return
+    }
+
+    var baseSrc = target.currentSrc || target.src
+    if (!baseSrc) return
+
+    var token = ++__imageZoomToken
+    var baseImg = document.createElement('img')
+    baseImg.className = 'img-zoom-base'
+    baseImg.decoding = 'sync'
+    baseImg.alt = target.alt || ''
+    baseImg.src = baseSrc
+
+    // 先确保克隆层已在 GPU 解码就绪再隐藏原图，彻底消除点击瞬间黑闪
+    waitForImageDecode(baseImg, 120).then(function launchZoomAnimation() {
+        if (token !== __imageZoomToken || __imageZoomState || !target.isConnected) return
+
+        var rect = target.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) return
+
+        var viewportW = document.documentElement.clientWidth || window.innerWidth
+        var viewportH = document.documentElement.clientHeight || window.innerHeight
+        var margin = viewportW <= 600 ? 12 : 24
+        var maxW = Math.max(1, viewportW - margin * 2)
+        var maxH = Math.max(1, viewportH - margin * 2)
+
+        // 优先取 HTML 原始像素宽高，避免 <picture> + sizes 的密度修正 naturalWidth 导致桌面端缩成 scale(1)
+        var attrW = parseInt(target.getAttribute('width'), 10) || 0
+        var attrH = parseInt(target.getAttribute('height'), 10) || 0
+        var isSvg = /\.svg(?:$|[?#])/i.test(baseSrc)
+        var intrinsicW = isSvg ? maxW : Math.max(attrW, target.naturalWidth || 0)
+        var intrinsicH = isSvg ? maxH : Math.max(attrH, target.naturalHeight || 0)
+
+        var capW = intrinsicW > 0 ? Math.min(Math.max(rect.width, intrinsicW), maxW) : maxW
+        var capH = intrinsicH > 0 ? Math.min(Math.max(rect.height, intrinsicH), maxH) : maxH
+        var scale = Math.min(capW / rect.width, capH / rect.height)
+        if (!isFinite(scale) || scale <= 0) scale = 1
+
+        var dx = viewportW / 2 - (rect.left + rect.width / 2)
+        var dy = viewportH / 2 - (rect.top + rect.height / 2)
+
+        var backdrop = document.createElement('div')
+        backdrop.className = 'img-zoom-backdrop'
+        backdrop.setAttribute('aria-hidden', 'true')
+
+        var stage = document.createElement('div')
+        stage.className = 'img-zoom-stage'
+        stage.setAttribute('role', 'dialog')
+        stage.setAttribute('aria-modal', 'true')
+        stage.setAttribute('aria-label', target.alt ? '图片预览：' + target.alt : '图片预览')
+        stage.style.left = rect.left + 'px'
+        stage.style.top = rect.top + 'px'
+        stage.style.width = rect.width + 'px'
+        stage.style.height = rect.height + 'px'
+        stage.style.transform = 'translate3d(0, 0, 0) scale(1)'
+        stage.appendChild(baseImg)
+
+        var startScrollY = window.scrollY || window.pageYOffset || 0
+        var state = {
+            token: token,
+            target: target,
+            baseSrc: baseImg.src,
+            backdrop: backdrop,
+            stage: stage,
+            openRect: rect,
+            closing: false,
+            openTimer: null,
+            closeTimer: null,
+            onKeydown: null,
+            onScroll: null,
+            onResize: null
+        }
+
+        state.onKeydown = function(event) {
+            if (event.key === 'Escape' || event.key === 'Esc' || event.keyCode === 27) {
+                closeImageZoom(false)
+            }
+        }
+        state.onScroll = function() {
+            var currentScrollY = window.scrollY || window.pageYOffset || 0
+            if (Math.abs(currentScrollY - startScrollY) > 40) {
+                closeImageZoom(false)
+            }
+        }
+        state.onResize = function() {
+            closeImageZoom(false)
+        }
+
+        backdrop.addEventListener('click', function() { closeImageZoom(false) })
+        stage.addEventListener('click', function() { closeImageZoom(false) })
+        document.addEventListener('keydown', state.onKeydown)
+        window.addEventListener('scroll', state.onScroll, { passive: true })
+        window.addEventListener('resize', state.onResize)
+
+        __imageZoomState = state
+        document.body.appendChild(backdrop)
+        document.body.appendChild(stage)
+        // baseImg 已完成解码且覆盖在原图完全一致的像素位置上，此时隐藏原图无缝衔接
+        target.classList.add('img-zoom-source-hidden')
+        document.body.classList.add('zoom-preview-open')
+
+        // 强制提交首帧起始几何状态，立即启动 GPU 过渡动画（无需等待可能被节流的 rAF）
+        void stage.offsetWidth
+
+        var openedDone = false
+        var handleOpened = function() {
+            if (openedDone) return
+            openedDone = true
+            stage.removeEventListener('transitionend', onOpenTransitionEnd)
+            if (state.openTimer) {
+                window.clearTimeout(state.openTimer)
+                state.openTimer = null
+            }
+            upgradeZoomToHdImage(state)
+        }
+        var onOpenTransitionEnd = function(event) {
+            if (event.target === stage && event.propertyName === 'transform') {
+                handleOpened()
+            }
+        }
+        stage.addEventListener('transitionend', onOpenTransitionEnd)
+        state.openTimer = window.setTimeout(handleOpened, 340)
+
+        backdrop.classList.add('is-open')
+        stage.style.transform = 'translate3d(' + dx + 'px, ' + dy + 'px, 0) scale(' + scale + ')'
+    })
 }
 
 /**
@@ -1150,22 +1401,10 @@ function initImageRecovery() {
 }
 
 /**
- * 使用全局事件委托实现正文图片点击放大：断图点击优先重试，正常图悬停预热并点击展开
+ * 使用全局事件委托实现正文图片点击放大：断图点击优先重试，正常图即时零闪烁放大
  */
 function initImagePreviewDelegate() {
     if (__imagePreviewBound) return
-
-    // 桌面端鼠标首次移入正文图片时提前静默拉取脚本，点击时零等待
-    document.addEventListener('pointerenter', function(event) {
-        if (event.pointerType && event.pointerType !== 'mouse') return
-        var target = event.target
-        if (!target || target.tagName !== 'IMG') return
-        if (!target.closest || !target.closest('.post-content')) return
-        if (target.classList.contains('is-img-error')) return
-        if (window.__mediumZoomInstance || __mediumZoomPromise) return
-        if (getNetworkTier() === 'poor' || getNetworkTier() === 'offline') return
-        ensureMediumZoom()
-    }, true)
 
     document.addEventListener('click', function(event) {
         var target = event.target
@@ -1181,19 +1420,12 @@ function initImagePreviewDelegate() {
             return
         }
 
-        // 未加载完成的图片不触发放大层，避免 medium-zoom 在 currentSrc 为空时误下载原 PNG
+        // 未加载完成的图片不触发放大层，避免放大空白占位
         if (!target.complete || target.naturalWidth === 0) return
-        if (target.classList.contains('medium-zoom-image')) return
 
         event.preventDefault()
         target.classList.add('previewable-image')
-
-        // 脚本尚未加载完就离开文章时，不对旧的图片执行放大。
-        ensureMediumZoom().then(function openCurrentImage(zoom) {
-            if (!zoom || !target.isConnected) return
-            zoom.attach(target)
-            zoom.open({ target: target })
-        })
+        openImageZoom(target)
     })
 
     __imagePreviewBound = true
@@ -1397,8 +1629,8 @@ function swapPjaxContainers(snapshot) {
     var root = document.getElementById('swup')
     var main = document.importNode(snapshot.mainNode, true)
     var footer = document.importNode(snapshot.footerNode, true)
-    // 解除旧图引用，避免放大组件保留整棵已离开的文章节点树。
-    if (window.__mediumZoomInstance) window.__mediumZoomInstance.detach()
+    // 切页时立刻回收图片放大层，避免保留已离开的文章节点树。
+    closeImageZoom(true)
     closeAllWxQrcodePopovers(null)
     footer.appendChild(root.querySelector(':scope > footer > .copyright'))
     syncSnapshotHead(snapshot)

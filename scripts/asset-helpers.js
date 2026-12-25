@@ -538,8 +538,8 @@ hexo.extend.helper.register('article_images', function articleImages(html) {
       : escapeAttrValue(context.url_for(asset.variants[0].url));
     const lowSrc = escapeAttrValue(context.url_for(asset.lowUrl));
 
-    // 将原尺寸无损 WebP 存到 data-hd-src，由前端在放大动画完成后非阻塞替换为高清图
-    // 避开 medium-zoom 原生 data-zoom-src 在弱网下等待原图导致居中动画卡死的问题
+    // 将原尺寸无损 WebP 存到 data-hd-src，由前端原生放大层在动画完成后后台解码并无感叠放高清图
+    // 避免阻塞首帧居中动画或原地切换 src 引发闪烁
     if (asset.zoomUrl && !/\sdata-hd-src=/i.test(img)) {
       const zoomSrc = escapeAttrValue(context.url_for(asset.zoomUrl));
       img = img.replace(/(\/?)>$/, ' data-hd-src="' + zoomSrc + '"$1>');
