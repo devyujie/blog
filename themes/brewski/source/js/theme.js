@@ -46,6 +46,7 @@ var __imageRetryMax = 2
 var __imageRetryDelays = [1500, 3500]
 var __imageZoomState = null
 var __imageZoomToken = 0
+var __scrollTopCancel = null
 
 /**
  * 安排低优先级空闲任务，返回可用于取消该任务的句柄函数
@@ -703,14 +704,75 @@ function setPjaxLoading(isLoading) {
 }
 
 /**
- * 立刻滚回页面顶部并标记程序滚动，避免触发无谓的目录中间态刷新
+ * 取消正在进行的渐进回顶动画并清理中断监听，避免与用户手势或切页冲突
+ */
+function cancelScrollToTop() {
+    if (typeof __scrollTopCancel === 'function') {
+        var stop = __scrollTopCancel
+        __scrollTopCancel = null
+        stop()
+    }
+}
+
+/**
+ * 渐进平滑返回页面顶部：按滚动距离自适应 260~480ms（长文不拖沓），支持手势随时打断
  */
 function scrollToTop() {
+    cancelScrollToTop()
     var start = window.scrollY || document.documentElement.scrollTop || 0
     if (start <= 0) return
+
+    // 尊重系统减少动态效果设置，直接回顶
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        window.__isProgrammaticScroll = true
+        window.scrollTo(0, 0)
+        window.__isProgrammaticScroll = false
+        return
+    }
+
+    var duration = Math.min(480, Math.max(260, Math.round(start * 0.06 + 220)))
+    var startTime = 0
+    var rafId = 0
+
+    var finish = function() {
+        if (rafId) {
+            window.cancelAnimationFrame(rafId)
+            rafId = 0
+        }
+        window.removeEventListener('wheel', onUserInterrupt)
+        window.removeEventListener('touchstart', onUserInterrupt)
+        window.removeEventListener('pointerdown', onUserInterrupt)
+        window.__isProgrammaticScroll = false
+        __scrollTopCancel = null
+    }
+
+    var onUserInterrupt = function() {
+        finish()
+    }
+
+    __scrollTopCancel = finish
     window.__isProgrammaticScroll = true
-    window.scrollTo(0, 0)
-    window.__isProgrammaticScroll = false
+    window.addEventListener('wheel', onUserInterrupt, { passive: true })
+    window.addEventListener('touchstart', onUserInterrupt, { passive: true })
+    window.addEventListener('pointerdown', onUserInterrupt, { passive: true })
+
+    var step = function(now) {
+        if (!startTime) startTime = now
+        var progress = Math.min(1, (now - startTime) / duration)
+        // 使用 cubic ease-out：前段快速收拢距离，接近顶部柔和减速停稳
+        var eased = 1 - Math.pow(1 - progress, 3)
+        var nextY = Math.round(start * (1 - eased))
+        window.scrollTo(0, nextY)
+
+        if (progress < 1 && nextY > 0) {
+            rafId = window.requestAnimationFrame(step)
+            return
+        }
+        window.scrollTo(0, 0)
+        finish()
+    }
+
+    rafId = window.requestAnimationFrame(step)
 }
 
 /**
@@ -981,12 +1043,17 @@ function cleanupImageZoomState(state) {
         state.closeTimer = null
     }
     if (state.onKeydown) document.removeEventListener('keydown', state.onKeydown)
+    if (state.onWheel) window.removeEventListener('wheel', state.onWheel)
+    if (state.onTouchMove) window.removeEventListener('touchmove', state.onTouchMove)
     if (state.onScroll) window.removeEventListener('scroll', state.onScroll)
     if (state.onResize) window.removeEventListener('resize', state.onResize)
 
     // 先恢复原图可见再移除放大层，保证关闭瞬间零闪烁
     if (state.target) {
         state.target.classList.remove('img-zoom-source-hidden')
+    }
+    if (state.closeBtn && state.closeBtn.parentNode) {
+        state.closeBtn.parentNode.removeChild(state.closeBtn)
     }
     if (state.stage && state.stage.parentNode) {
         state.stage.parentNode.removeChild(state.stage)
@@ -1026,12 +1093,17 @@ function closeImageZoom(immediate) {
 
     var stage = state.stage
     var backdrop = state.backdrop
+    var closeBtn = state.closeBtn
     var target = state.target
     var openRect = state.openRect
 
     if (backdrop) {
         backdrop.classList.remove('is-open')
         backdrop.style.pointerEvents = 'none'
+    }
+    if (closeBtn) {
+        closeBtn.classList.remove('is-open')
+        closeBtn.style.pointerEvents = 'none'
     }
     if (stage) {
         stage.style.pointerEvents = 'none'
@@ -1171,31 +1243,65 @@ function openImageZoom(target) {
         stage.style.transform = 'translate3d(0, 0, 0) scale(1)'
         stage.appendChild(baseImg)
 
+        var closeBtn = document.createElement('button')
+        closeBtn.type = 'button'
+        closeBtn.className = 'img-zoom-close'
+        closeBtn.setAttribute('aria-label', '关闭图片预览')
+        closeBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>'
+
+        var startScrollX = window.scrollX || window.pageXOffset || 0
         var startScrollY = window.scrollY || window.pageYOffset || 0
+        var scrollKeys = {
+            ' ': true,
+            Spacebar: true,
+            PageUp: true,
+            PageDown: true,
+            End: true,
+            Home: true,
+            ArrowUp: true,
+            ArrowDown: true
+        }
         var state = {
             token: token,
             target: target,
             baseSrc: baseImg.src,
             backdrop: backdrop,
             stage: stage,
+            closeBtn: closeBtn,
             openRect: rect,
             closing: false,
             openTimer: null,
             closeTimer: null,
             onKeydown: null,
+            onWheel: null,
+            onTouchMove: null,
             onScroll: null,
             onResize: null
         }
 
+        // 预览期间拦截滚轮、触控滑动、滚动快捷键以及滚动条拖动，不改 overflow 避免 0px 布局抖动
         state.onKeydown = function(event) {
             if (event.key === 'Escape' || event.key === 'Esc' || event.keyCode === 27) {
+                event.preventDefault()
                 closeImageZoom(false)
+                return
+            }
+            if (scrollKeys[event.key]) {
+                event.preventDefault()
             }
         }
+        state.onWheel = function(event) {
+            event.preventDefault()
+        }
+        state.onTouchMove = function(event) {
+            event.preventDefault()
+        }
         state.onScroll = function() {
-            var currentScrollY = window.scrollY || window.pageYOffset || 0
-            if (Math.abs(currentScrollY - startScrollY) > 40) {
-                closeImageZoom(false)
+            if (state.closing) return
+            var curX = window.scrollX || window.pageXOffset || 0
+            var curY = window.scrollY || window.pageYOffset || 0
+            if (curX !== startScrollX || curY !== startScrollY) {
+                window.scrollTo(startScrollX, startScrollY)
             }
         }
         state.onResize = function() {
@@ -1204,13 +1310,20 @@ function openImageZoom(target) {
 
         backdrop.addEventListener('click', function() { closeImageZoom(false) })
         stage.addEventListener('click', function() { closeImageZoom(false) })
+        closeBtn.addEventListener('click', function(event) {
+            event.stopPropagation()
+            closeImageZoom(false)
+        })
         document.addEventListener('keydown', state.onKeydown)
+        window.addEventListener('wheel', state.onWheel, { passive: false })
+        window.addEventListener('touchmove', state.onTouchMove, { passive: false })
         window.addEventListener('scroll', state.onScroll, { passive: true })
         window.addEventListener('resize', state.onResize)
 
         __imageZoomState = state
         document.body.appendChild(backdrop)
         document.body.appendChild(stage)
+        document.body.appendChild(closeBtn)
         // baseImg 已完成解码且覆盖在原图完全一致的像素位置上，此时隐藏原图无缝衔接
         target.classList.add('img-zoom-source-hidden')
         document.body.classList.add('zoom-preview-open')
@@ -1238,6 +1351,7 @@ function openImageZoom(target) {
         state.openTimer = window.setTimeout(handleOpened, 340)
 
         backdrop.classList.add('is-open')
+        closeBtn.classList.add('is-open')
         stage.style.transform = 'translate3d(' + dx + 'px, ' + dy + 'px, 0) scale(' + scale + ')'
     })
 }
@@ -1629,7 +1743,8 @@ function swapPjaxContainers(snapshot) {
     var root = document.getElementById('swup')
     var main = document.importNode(snapshot.mainNode, true)
     var footer = document.importNode(snapshot.footerNode, true)
-    // 切页时立刻回收图片放大层，避免保留已离开的文章节点树。
+    // 切页时立刻回收图片放大层与未完成的回顶动画，避免保留已离开的文章节点树。
+    cancelScrollToTop()
     closeImageZoom(true)
     closeAllWxQrcodePopovers(null)
     footer.appendChild(root.querySelector(':scope > footer > .copyright'))

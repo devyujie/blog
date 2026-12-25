@@ -345,6 +345,68 @@ body.zoom-preview-open .post-content img.previewable-image:hover {
   opacity: 1;
 }
 
+.img-zoom-close {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  z-index: 1202;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  box-sizing: border-box;
+  -webkit-appearance: none;
+  appearance: none;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.92);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  transition:
+    opacity 240ms cubic-bezier(0.2, 0, 0.2, 1),
+    background-color 160ms ease,
+    transform 160ms ease;
+}
+
+.img-zoom-close.is-open {
+  opacity: 1;
+}
+
+.img-zoom-close:hover {
+  background: rgba(255, 255, 255, 0.26);
+  color: #fff;
+  transform: scale(1.06);
+}
+
+.img-zoom-close:active {
+  transform: scale(0.96);
+}
+
+.img-zoom-close:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+
+.img-zoom-close svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
+@media screen and (max-width: 600px) {
+  .img-zoom-close {
+    top: 14px;
+    right: 14px;
+    width: 36px;
+    height: 36px;
+  }
+}
+
 .post-content .tip {
   position: relative;
   margin: 2em 0;
@@ -470,7 +532,8 @@ body.zoom-preview-open .post-content img.previewable-image:hover {
   .post-declare-badge[data-declare-tooltip]::before,
   .img-zoom-backdrop,
   .img-zoom-stage,
-  .img-zoom-hd {
+  .img-zoom-hd,
+  .img-zoom-close {
     transition: none;
   }
 }

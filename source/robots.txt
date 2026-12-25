@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://bianyujie.cn/sitemap.xml
+Sitemap: https://www.bianyujie.cn/sitemap.xml
