@@ -957,9 +957,26 @@ function ensureMediumZoom() {
             window.__mediumZoomInstance.on('open', function() {
                 document.body.classList.add('zoom-preview-open')
             })
-            // 动画期间切页时组件暂不接受关闭，打开完成后立即回收。
-            window.__mediumZoomInstance.on('opened', function closeStalePreview(event) {
-                if (!event.target.isConnected) window.__mediumZoomInstance.close()
+            // 动画期间切页时组件暂不接受关闭，打开完成后立即回收；正常网下后台静默升级高清原图
+            window.__mediumZoomInstance.on('opened', function handleZoomOpened(event) {
+                var target = event.target
+                if (!target || !target.isConnected) {
+                    window.__mediumZoomInstance.close()
+                    return
+                }
+                var hdSrc = target.getAttribute('data-hd-src')
+                if (!hdSrc || getNetworkTier() !== 'fast') return
+
+                // 非阻塞后台预载原尺寸无损 WebP，就绪后无缝替换当前居中大图，绝不卡住放大与关闭动画
+                var loader = new Image()
+                loader.onload = function applyHdZoomImage() {
+                    if (!window.__mediumZoomInstance || window.__mediumZoomInstance.getZoomedImage() !== target) return
+                    var openedImg = document.querySelector('img.medium-zoom-image--opened')
+                    if (openedImg && openedImg.src !== loader.src) {
+                        openedImg.src = loader.src
+                    }
+                }
+                loader.src = hdSrc
             })
             window.__mediumZoomInstance.on('closed', function() {
                 document.body.classList.remove('zoom-preview-open')
@@ -1064,20 +1081,10 @@ function preparePostImages() {
                 source.setAttribute('srcset', source.getAttribute('data-low-src'))
                 source.removeAttribute('sizes')
             }
-            // medium-zoom 在存在 data-zoom-src 时会等待原图完成才播放动画，弱网下先移除确保秒开
-            if (img.hasAttribute('data-zoom-src')) {
-                img.setAttribute('data-zoom-hd', img.getAttribute('data-zoom-src'))
-                img.removeAttribute('data-zoom-src')
-            }
-        } else {
-            if (source && source.getAttribute('data-full-srcset')) {
-                source.setAttribute('srcset', source.getAttribute('data-full-srcset'))
-                source.setAttribute('sizes', '(max-width: 820px) 90vw, 720px')
-                source.removeAttribute('data-full-srcset')
-            }
-            if (img.hasAttribute('data-zoom-hd') && !img.hasAttribute('data-zoom-src')) {
-                img.setAttribute('data-zoom-src', img.getAttribute('data-zoom-hd'))
-            }
+        } else if (source && source.getAttribute('data-full-srcset')) {
+            source.setAttribute('srcset', source.getAttribute('data-full-srcset'))
+            source.setAttribute('sizes', '(max-width: 820px) 90vw, 720px')
+            source.removeAttribute('data-full-srcset')
         }
     }
 }

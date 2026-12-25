@@ -538,10 +538,11 @@ hexo.extend.helper.register('article_images', function articleImages(html) {
       : escapeAttrValue(context.url_for(asset.variants[0].url));
     const lowSrc = escapeAttrValue(context.url_for(asset.lowUrl));
 
-    // 点击放大时优先拉取原尺寸无损 WebP，平时阅读仅加载适配尺寸
-    if (asset.zoomUrl && !/\sdata-zoom-src=/i.test(img)) {
+    // 将原尺寸无损 WebP 存到 data-hd-src，由前端在放大动画完成后非阻塞替换为高清图
+    // 避开 medium-zoom 原生 data-zoom-src 在弱网下等待原图导致居中动画卡死的问题
+    if (asset.zoomUrl && !/\sdata-hd-src=/i.test(img)) {
       const zoomSrc = escapeAttrValue(context.url_for(asset.zoomUrl));
-      img = img.replace(/(\/?)>$/, ' data-zoom-src="' + zoomSrc + '"$1>');
+      img = img.replace(/(\/?)>$/, ' data-hd-src="' + zoomSrc + '"$1>');
     }
 
     const sizesAttr = hasMultiVariants ? ' sizes="(max-width: 820px) 90vw, 720px"' : '';
